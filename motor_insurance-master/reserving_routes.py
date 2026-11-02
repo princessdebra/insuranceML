@@ -442,3 +442,118 @@ async def injury_transition(claim_id: str, b: InjuryTransitionBody):
         except (reserving_injury.InjuryError, ledger.LedgerError) as e:
             raise HTTPException(status_code=400, detail=str(e))
         return {"success": True, "injury": view, "reserves": claim_summary(conn, claim_id)}
+
+
+# ── actuarial: triangles, methods, selections, assumptions ─────────────────
+import reserving_actuarial  # noqa: E402
+import reserving_calc  # noqa: E402,F401
+
+
+def _check_coverage(cov: str) -> None:
+    if cov not in rdb.COVERAGES:
+        raise HTTPException(status_code=400, detail=f"coverage must be one of {', '.join(rdb.COVERAGES)}")
+
+
+@reserving_router.get("/reports/triangles")
+async def report_triangles(coverage: str, kind: str = "paid", as_of: Optional[str] = None, restate: bool = False):
+    _check_coverage(coverage)
+    if kind not in ("paid", "incurred"):
+        raise HTTPException(status_code=400, detail="kind must be paid or incurred")
+    with connect() as conn:
+        fn = reserving_actuarial.build_restater(conn, coverage, as_of) if restate and hasattr(reserving_actuarial, "build_restater") else None
+        return {"success": True, "restated": bool(fn), **reserving_actuarial.triangle_view(conn, coverage, kind, as_of, fn)}
+
+
+@reserving_router.get("/reports/methods")
+async def report_methods(coverage: str, as_of: Optional[str] = None, restate: bool = False):
+    _check_coverage(coverage)
+    with connect() as conn:
+        fn = reserving_actuarial.build_restater(conn, coverage, as_of) if restate and hasattr(reserving_actuarial, "build_restater") else None
+        return {"success": True, "restated": bool(fn), **reserving_actuarial.analyse_coverage(conn, coverage, as_of, fn)}
+
+
+class SelectionBody(BaseModel):
+    user_id: str
+    accident_period: str
+    coverage: str
+    method: str
+
+
+@reserving_router.post("/selection")
+async def set_selection(b: SelectionBody):
+    with connect() as conn:
+        require_actuary(conn, b.user_id)
+        try:
+            reserving_actuarial.select_method(conn, b.accident_period, b.coverage, b.method, b.user_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"success": True}
+
+
+class ElrBody(BaseModel):
+    user_id: str
+    accident_period: str
+    coverage: str
+    elr: float
+
+
+@reserving_router.post("/elr")
+async def set_elr(b: ElrBody):
+    with connect() as conn:
+        require_actuary(conn, b.user_id)
+        try:
+            reserving_actuarial.set_elr(conn, b.accident_period, b.coverage, b.elr, b.user_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"success": True}
+
+
+class PremiumImportBody(BaseModel):
+    user_id: str
+    csv: str
+
+
+@reserving_router.post("/premium/import")
+async def premium_import(b: PremiumImportBody):
+    """CSV columns: month,vehicle_class,region,earned_premium (KES). Reserving role only."""
+    with connect() as conn:
+        require_actuary(conn, b.user_id)
+        try:
+            return {"success": True, "rows": reserving_actuarial.import_premium(conn, b.csv, b.user_id)}
+        except (ValueError, KeyError) as e:
+            raise HTTPException(status_code=400, detail=f"Could not import premiums: {e}")
+
+
+EDITABLE_CONFIG = {"payment_pattern", "default_elr", "tail_factor", "assumed_inflation_annual", "drift_n_full", "total_loss_threshold_pct",
+                   "bi_review_days", "garage_rate_per_hour_minor", "default_initial_reserve_minor", "injury_rules"}
+
+
+@reserving_router.get("/config")
+async def get_all_config():
+    with connect() as conn:
+        rows = conn.execute("SELECT key, value, updated_by, updated_at FROM reserving_config ORDER BY key").fetchall()
+        import json as _json
+        return {"success": True, "config": {r["key"]: {"value": _json.loads(r["value"]), "updated_by": r["updated_by"], "updated_at": r["updated_at"]} for r in rows}}
+
+
+class ConfigBody(BaseModel):
+    user_id: str
+    value: object
+
+
+@reserving_router.put("/config/{key}")
+async def put_config(key: str, b: ConfigBody):
+    """Payment patterns, ELR defaults, tail factor, injury rules... Reserving role only; every change is audited."""
+    if key not in EDITABLE_CONFIG:
+        raise HTTPException(status_code=400, detail=f"'{key}' is not editable")
+    with connect() as conn:
+        require_actuary(conn, b.user_id)
+        rdb.set_config(conn, key, b.value, b.user_id)
+        return {"success": True}
+
+
+@reserving_router.get("/audit")
+async def get_audit(limit: int = 100):
+    with connect() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM reserving_audit ORDER BY id DESC LIMIT ?", (limit,))]
+        return {"success": True, "audit": rows}
