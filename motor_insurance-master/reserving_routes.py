@@ -234,3 +234,118 @@ async def seed_sample_data(b: SeedBody):
         audit(conn, b.user_id, "SEED_SAMPLE_DATA", None, None, res)
         conn.commit()
         return {"success": True, **res}
+
+
+# ── parts catalogue and repair estimate ────────────────────────────────────
+import reserving_parts  # noqa: E402
+
+
+@reserving_router.get("/parts")
+async def parts_search(q: str = "", make: str = "", model: str = "", year: Optional[int] = None):
+    with connect() as conn:
+        return {"success": True, "parts": reserving_parts.search_parts(conn, q, make, model, year)}
+
+
+class CsvImportBody(BaseModel):
+    csv: str
+    user_id: str
+
+
+@reserving_router.post("/parts/import")
+async def parts_import(b: CsvImportBody):
+    """CSV columns: part_number,name,category,make,model,year_from,year_to,oem,supplier,price,valid_from,valid_to"""
+    with connect() as conn:
+        require_adjuster(conn, b.user_id)
+        try:
+            return {"success": True, **reserving_parts.import_catalogue(conn, reserving_parts.CsvFeed(b.csv), b.user_id)}
+        except (ValueError, KeyError) as e:
+            raise HTTPException(status_code=400, detail=f"Could not import this CSV: {e}")
+
+
+@reserving_router.get("/parts/{part_id}/prices")
+async def part_prices(part_id: int):
+    with connect() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM part_price WHERE part_id = ? ORDER BY valid_from DESC", (part_id,))]
+        return {"success": True, "prices": rows}
+
+
+class RepairLineBody(BaseModel):
+    created_by: str
+    part_id: Optional[int] = None
+    description: Optional[str] = None
+    quantity: int = 1
+    unit_price: Optional[float] = None
+    labour_hours: float = 0.0
+    labour_rate: Optional[float] = None
+    garage: Optional[str] = None
+
+
+@reserving_router.get("/claims/{claim_id}/repair")
+async def get_repair(claim_id: str):
+    with connect() as conn:
+        strategy_for(conn, claim_id)
+        return {"success": True, **reserving_parts.repair_summary(conn, claim_id)}
+
+
+@reserving_router.post("/claims/{claim_id}/repair-lines")
+async def add_repair_line(claim_id: str, b: RepairLineBody):
+    with connect() as conn:
+        strategy_for(conn, claim_id)
+        require_adjuster(conn, b.created_by)
+        try:
+            reserving_parts.add_repair_line(
+                conn, claim_id, created_by=b.created_by, part_id=b.part_id, description=b.description, quantity=b.quantity,
+                unit_price_minor=to_minor(b.unit_price) if b.unit_price is not None else None, labour_hours=b.labour_hours,
+                labour_rate_minor=to_minor(b.labour_rate) if b.labour_rate is not None else None, garage=b.garage)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"success": True, **reserving_parts.repair_summary(conn, claim_id)}
+
+
+class RemoveLineBody(BaseModel):
+    user_id: str
+
+
+@reserving_router.post("/claims/{claim_id}/repair-lines/{line_id}/remove")
+async def remove_repair_line(claim_id: str, line_id: int, b: RemoveLineBody):
+    with connect() as conn:
+        strategy_for(conn, claim_id)
+        require_adjuster(conn, b.user_id)
+        reserving_parts.remove_repair_line(conn, line_id)
+        return {"success": True, **reserving_parts.repair_summary(conn, claim_id)}
+
+
+class MarketValueBody(BaseModel):
+    user_id: str
+    market_value: float
+
+
+@reserving_router.post("/claims/{claim_id}/market-value")
+async def set_market_value(claim_id: str, b: MarketValueBody):
+    with connect() as conn:
+        strategy_for(conn, claim_id)
+        require_adjuster(conn, b.user_id)
+        conn.execute("UPDATE claim_reserving_meta SET market_value_minor = ? WHERE claim_id = ?", (to_minor(b.market_value), claim_id))
+        audit(conn, b.user_id, "MARKET_VALUE_SET", claim_id, None, b.market_value)
+        conn.commit()
+        return {"success": True, **reserving_parts.repair_summary(conn, claim_id)}
+
+
+class ApplyBody(BaseModel):
+    user_id: str
+
+
+@reserving_router.post("/claims/{claim_id}/repair/apply-reserve")
+async def apply_repair_reserve(claim_id: str, b: ApplyBody):
+    """Sets the own-damage case reserve from the estimate (or from the total-loss payout), as a normal reserve revision."""
+    with connect() as conn:
+        st = strategy_for(conn, claim_id)
+        require_adjuster(conn, b.user_id)
+        summary = reserving_parts.repair_summary(conn, claim_id)
+        a = summary["assessment"]
+        if not a:
+            raise HTTPException(status_code=400, detail="Add repair lines first")
+        ledger.add_reserve(conn, claim_id=claim_id, coverage="OWN_DAMAGE", amount_minor=a["suggested_reserve_minor"], set_by=b.user_id,
+                           reason_code="TOTAL_LOSS" if a["total_loss"] else "REPAIR_ESTIMATE",
+                           note=a.get("basis"), line_of_business=st.line_of_business, allowed_coverages=st.coverages)
+        return {"success": True, **claim_summary(conn, claim_id)}

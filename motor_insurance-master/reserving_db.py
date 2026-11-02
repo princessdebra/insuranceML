@@ -230,6 +230,7 @@ def init_reserving() -> None:
         try:
             import reserving_parts
             reserving_parts.init_parts(conn)
+            reserving_parts.seed_reference_parts(conn)
         except ImportError:
             pass
         try:
