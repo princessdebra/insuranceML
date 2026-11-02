@@ -237,3 +237,20 @@ def runoff_test(estimated_reserve: float, actual_subsequent_paid: float, still_o
     ratio = actual / estimated_reserve if estimated_reserve > 0 else None
     return {"estimated": estimated_reserve, "actual": actual, "difference": estimated_reserve - actual, "ratio": ratio,
             "verdict": None if ratio is None else ("INADEQUATE" if ratio > 1.10 else "REDUNDANT" if ratio < 0.90 else "ADEQUATE")}
+
+
+def project_payouts_inflated(outstanding: Dict[str, int], patterns: Dict[str, Sequence[float]], annual_rates: Dict[str, float],
+                             horizons: Sequence[int] = (1, 3, 6, 12)) -> Dict[str, Dict[int, int]]:
+    """Like project_payouts, but the reserve is at today's prices, so money paid i months from now costs
+    (1 + annual rate)^(i/12) more. annual_rates is per coverage."""
+    out: Dict[str, Dict[int, int]] = {}
+    for cov, amount in outstanding.items():
+        pat = normalise_pattern(patterns.get(cov) or [])
+        rate = annual_rates.get(cov, 0.0)
+        out[cov] = {}
+        for h in horizons:
+            total = 0.0
+            for i, share in enumerate(pat[:h], start=1):
+                total += project_inflated(amount * share, rate, i)
+            out[cov][h] = int(round(total))
+    return out

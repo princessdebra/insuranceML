@@ -557,3 +557,53 @@ async def get_audit(limit: int = 100):
     with connect() as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM reserving_audit ORDER BY id DESC LIMIT ?", (limit,))]
         return {"success": True, "audit": rows}
+
+
+# ── monitoring, adequacy, inflation ────────────────────────────────────────
+@reserving_router.get("/reports/monitoring")
+async def report_monitoring(as_of: Optional[str] = None):
+    with connect() as conn:
+        return {"success": True, **reserving_actuarial.monitoring(conn, as_of)}
+
+
+@reserving_router.get("/reports/adequacy")
+async def report_adequacy(as_of: Optional[str] = None):
+    with connect() as conn:
+        return {"success": True, **reserving_actuarial.adequacy_backtest(conn, as_of),
+                "snapshots": reserving_actuarial.snapshot_comparison(conn, as_of)}
+
+
+class SnapshotBody(BaseModel):
+    user_id: str
+
+
+@reserving_router.post("/snapshots")
+async def take_snapshot(b: SnapshotBody):
+    with connect() as conn:
+        require_actuary(conn, b.user_id)
+        return {"success": True, "rows": reserving_actuarial.take_snapshot(conn, b.user_id)}
+
+
+@reserving_router.get("/inflation")
+async def get_inflation():
+    with connect() as conn:
+        return {"success": True, "indices": {k: reserving_actuarial.index_table(conn, k) for k in ("PARTS_LABOUR", "INJURY_MEDICAL")},
+                "assumed_annual": rdb.get_config(conn, "assumed_inflation_annual")}
+
+
+class IndexBody(BaseModel):
+    user_id: str
+    kind: str
+    month: str
+    index_value: float
+
+
+@reserving_router.post("/inflation")
+async def set_inflation_index(b: IndexBody):
+    with connect() as conn:
+        require_actuary(conn, b.user_id)
+        try:
+            reserving_actuarial.set_index(conn, b.kind, b.month, b.index_value, b.user_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"success": True}

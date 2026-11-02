@@ -91,8 +91,8 @@ def seed_sample(conn, as_of: str = "2026-10", months: int = 24, seed: int = 42, 
                 sev = MEAN_COST[cov] * CLASS_SEVERITY[vclass] * _inflation_factor(acc_idx, base_idx, cov)
                 if cov == "BODILY_INJURY" and recent:
                     sev *= 1.55                              # planted drift: injury severity jumps in recent months
-                if vclass == "matatu_psv" and region == "Mombasa":
-                    sev *= 1.45                              # planted hot segment
+                if vclass == "matatu_psv":
+                    sev *= 1.5                               # planted hot segment: PSV claims run well above the portfolio
                 ult = max(5_000.0, rng.lognormvariate(math.log(sev), 0.55))
                 shares = DEV_SHARES[cov]
                 noisy = [max(0.0, s * rng.uniform(0.7, 1.3)) for s in shares]

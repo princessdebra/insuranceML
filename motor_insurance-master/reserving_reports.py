@@ -68,6 +68,12 @@ def monthly_report(conn, month: Optional[str] = None, line_of_business: str = "m
         outstanding[p["coverage"]] += p["outstanding_minor"]
 
     patterns = rdb.get_config(conn, "payment_pattern") or {}
+    assumed = rdb.get_config(conn, "assumed_inflation_annual") or {}
+    kind_of = {"OWN_DAMAGE": "PARTS_LABOUR", "THIRD_PARTY_PROPERTY": "PARTS_LABOUR", "BODILY_INJURY": "INJURY_MEDICAL"}
+
+    def rate_for(cov):
+        return float(assumed.get(kind_of[cov], 0.0))
+
     expected: Dict[str, Dict[int, int]] = {c: {h: 0 for h in HORIZONS} for c in COVERAGES}
     sources: Dict[str, str] = {}
     for cov in COVERAGES:
@@ -81,12 +87,12 @@ def monthly_report(conn, month: Optional[str] = None, line_of_business: str = "m
                 pat = calc.pattern_from_development(shares, age)
                 if not pat:       # beyond the learned horizon: assume it clears in the next month
                     pat = [1.0]
-                res = calc.project_payouts({cov: p["outstanding_minor"]}, {cov: pat}, HORIZONS)[cov]
+                res = calc.project_payouts_inflated({cov: p["outstanding_minor"]}, {cov: pat}, {cov: rate_for(cov)}, HORIZONS)[cov]
                 for h in HORIZONS:
                     expected[cov][h] += res[h]
         else:
             sources[cov] = "configured default pattern"
-            expected[cov] = calc.project_payouts({cov: outstanding[cov]}, patterns, HORIZONS)[cov]
+            expected[cov] = calc.project_payouts_inflated({cov: outstanding[cov]}, patterns, {cov: rate_for(cov)}, HORIZONS)[cov]
 
     acc_rows = conn.execute(
         """SELECT m.accident_month AS acc, p.coverage AS cov, COALESCE(SUM(p.amount_minor),0) AS s
@@ -110,5 +116,6 @@ def monthly_report(conn, month: Optional[str] = None, line_of_business: str = "m
         "expected_payout_total": {str(h): sum(expected[c][h] for c in COVERAGES) for h in HORIZONS},
         "pattern_source": sources,
         "paid_by_accident_month": [{"accident_month": k, **v, "total": sum(v.values())} for k, v in sorted(by_accident.items())],
-        "note": "Outstanding reserves are as at now; paid-this-month and accident-month figures are from the payment ledger.",
+        "inflation_assumed_annual": assumed,
+        "note": "Expected payouts include the assumed inflation on money paid in future months. Outstanding reserves are as at now; paid-this-month and accident-month figures are from the payment ledger.",
     }

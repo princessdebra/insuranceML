@@ -63,8 +63,10 @@ def test_monthly_report_small_ledger(rdb_conn):
     assert rep["outstanding_case_reserves"]["BODILY_INJURY"] == 500_000_00
     own = rep["expected_payout"]["OWN_DAMAGE"]
     default = rdb.DEFAULT_CONFIG["payment_pattern"]["OWN_DAMAGE"]
-    assert own["1"] == int(round(110_000_00 * default[0] / sum(default)))
-    assert own["12"] == 110_000_00                                                # the default pattern clears within 6 months
+    rate = rdb.DEFAULT_CONFIG["assumed_inflation_annual"]["PARTS_LABOUR"]
+    # month-1 money is inflated one month at the assumed annual rate; the whole pattern clears within the 12-month horizon
+    assert own["1"] == int(round(calc.project_inflated(110_000_00 * default[0] / sum(default), rate, 1)))
+    assert 110_000_00 < own["12"] < 110_000_00 * (1 + rate)
     assert rep["pattern_source"]["OWN_DAMAGE"] == "configured default pattern"
     acc = {r["accident_month"]: r for r in rep["paid_by_accident_month"]}
     assert acc["2026-09"]["OWN_DAMAGE"] == 50_000_00
@@ -87,3 +89,13 @@ def test_sample_data_is_reproducible_labelled_and_removable(rdb_conn):
     assert rep["outstanding_total"] > 0 and rep["paid_by_accident_month"]
     reserving_seed.clear_sample(rdb_conn)
     assert rdb_conn.execute("SELECT COUNT(*) FROM reserve_event").fetchone()[0] == 0
+
+
+def test_inflated_projection_worked_example():
+    # KES 1,000 at today's prices, paid 50% next month and 50% the month after, 12% a year assumed
+    out = calc.project_payouts_inflated({"X": 1000}, {"X": [0.5, 0.5]}, {"X": 0.12}, horizons=(1, 2))
+    m1 = 500 * 1.12 ** (1 / 12)
+    m2 = 500 * 1.12 ** (2 / 12)
+    assert out["X"][1] == int(round(m1))
+    assert out["X"][2] == int(round(m1 + m2))
+    assert calc.project_payouts_inflated({"X": 1000}, {"X": [1.0]}, {"X": 0.0}, horizons=(1,))["X"][1] == 1000
