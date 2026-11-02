@@ -184,6 +184,15 @@ async def record_payment(claim_id: str, b: PaymentBody):
     with connect() as conn:
         st = strategy_for(conn, claim_id)
         require_adjuster(conn, b.recorded_by)
+        if b.coverage == "BODILY_INJURY":
+            import reserving_injury
+            case = reserving_injury.get_case(conn, claim_id)
+            if not case:
+                raise HTTPException(status_code=400, detail="Open an injury case before paying bodily injury")
+            if b.kind == "INTERIM" and not reserving_injury.interim_allowed(case["state"]):
+                raise HTTPException(status_code=400, detail=f"Interim payments are not allowed while the injury case is at {case['state']}")
+            if case["state"] in ("LIABILITY_DENIED", "CLOSED"):
+                raise HTTPException(status_code=400, detail=f"No bodily injury payment can be made: the case is {case['state']}")
         try:
             pid = ledger.add_payment(conn, claim_id=claim_id, coverage=b.coverage, amount_minor=to_minor(b.amount), payee=b.payee,
                                      recorded_by=b.recorded_by, kind=b.kind, line_of_business=st.line_of_business,
@@ -349,3 +358,87 @@ async def apply_repair_reserve(claim_id: str, b: ApplyBody):
                            reason_code="TOTAL_LOSS" if a["total_loss"] else "REPAIR_ESTIMATE",
                            note=a.get("basis"), line_of_business=st.line_of_business, allowed_coverages=st.coverages)
         return {"success": True, **claim_summary(conn, claim_id)}
+
+
+# ── bodily injury journey ──────────────────────────────────────────────────
+import reserving_injury  # noqa: E402
+
+
+@reserving_router.get("/claims/{claim_id}/injury")
+async def get_injury(claim_id: str):
+    with connect() as conn:
+        strategy_for(conn, claim_id)
+        view = reserving_injury.case_view(conn, claim_id)
+        return {"success": True, "injury": view, "states": reserving_injury.STATES, "side_states": reserving_injury.SIDE_STATES}
+
+
+class OpenInjuryBody(BaseModel):
+    user_id: str
+    claimant_name: str = ""
+    description: str = ""
+
+
+@reserving_router.post("/claims/{claim_id}/injury")
+async def open_injury(claim_id: str, b: OpenInjuryBody):
+    with connect() as conn:
+        strategy_for(conn, claim_id)
+        require_adjuster(conn, b.user_id)
+        try:
+            return {"success": True, "injury": reserving_injury.open_case(conn, claim_id, b.user_id, b.claimant_name, b.description)}
+        except reserving_injury.InjuryError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+
+class InjuryValuationBody(BaseModel):
+    user_id: str
+    fault_pct: Optional[float] = None
+    general_damages: Optional[float] = None
+    special_medical: Optional[float] = None
+    special_earnings: Optional[float] = None
+    special_care: Optional[float] = None
+    future_loss: Optional[float] = None
+    offer: Optional[float] = None
+    liability_note: Optional[str] = None
+
+
+@reserving_router.post("/claims/{claim_id}/injury/valuation")
+async def injury_valuation(claim_id: str, b: InjuryValuationBody):
+    with connect() as conn:
+        strategy_for(conn, claim_id)
+        require_adjuster(conn, b.user_id)
+        fields = {}
+        for api, col in (("general_damages", "general_damages_minor"), ("special_medical", "special_medical_minor"),
+                         ("special_earnings", "special_earnings_minor"), ("special_care", "special_care_minor"),
+                         ("future_loss", "future_loss_minor"), ("offer", "offer_minor")):
+            v = getattr(b, api)
+            if v is not None:
+                fields[col] = to_minor(v)
+        if b.fault_pct is not None:
+            fields["fault_pct"] = b.fault_pct
+        if b.liability_note is not None:
+            fields["liability_note"] = b.liability_note
+        try:
+            return {"success": True, "injury": reserving_injury.update_valuation(conn, claim_id, b.user_id, fields)}
+        except reserving_injury.InjuryError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+
+class InjuryTransitionBody(BaseModel):
+    user_id: str
+    to_state: str
+    note: str = ""
+    reserve_amount: Optional[float] = None       # the reserve review figure; omit to use the current valuation
+
+
+@reserving_router.post("/claims/{claim_id}/injury/transition")
+async def injury_transition(claim_id: str, b: InjuryTransitionBody):
+    with connect() as conn:
+        st = strategy_for(conn, claim_id)
+        require_adjuster(conn, b.user_id)
+        try:
+            view = reserving_injury.transition(conn, claim_id, b.to_state, b.user_id, b.note,
+                                               to_minor(b.reserve_amount) if b.reserve_amount is not None else None,
+                                               st.line_of_business, st.coverages)
+        except (reserving_injury.InjuryError, ledger.LedgerError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"success": True, "injury": view, "reserves": claim_summary(conn, claim_id)}
