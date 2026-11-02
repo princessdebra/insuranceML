@@ -204,3 +204,33 @@ async def close(claim_id: str, b: CloseBody):
         require_adjuster(conn, b.closed_by)
         ledger.close_claim(conn, claim_id, b.closed_by, st.line_of_business, st.coverages)
         return {"success": True, **claim_summary(conn, claim_id)}
+
+
+# ── reports ────────────────────────────────────────────────────────────────
+import reserving_reports  # noqa: E402
+import reserving_seed  # noqa: E402
+
+
+@reserving_router.get("/reports/monthly")
+async def report_monthly(month: Optional[str] = None):
+    with connect() as conn:
+        return {"success": True, **reserving_reports.monthly_report(conn, month)}
+
+
+class SeedBody(BaseModel):
+    user_id: str
+    months: int = 24
+    as_of: Optional[str] = None
+
+
+@reserving_router.post("/seed-sample-data")
+async def seed_sample_data(b: SeedBody):
+    """Loads (or reloads) clearly-labelled synthetic motor history so the dashboard has data. Reserving role only."""
+    with connect() as conn:
+        require_actuary(conn, b.user_id)
+        import reserving_calc as calc
+        as_of = b.as_of or calc.add_months(reserving_reports.current_month(), -1)      # last complete month
+        res = reserving_seed.seed_sample(conn, as_of=as_of, months=b.months)
+        audit(conn, b.user_id, "SEED_SAMPLE_DATA", None, None, res)
+        conn.commit()
+        return {"success": True, **res}
