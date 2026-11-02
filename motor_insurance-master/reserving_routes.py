@@ -1,0 +1,206 @@
+"""HTTP API for claims reserving: /api/reserving/..."""
+import logging
+from typing import Dict, List, Optional
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+import reserving_db as rdb
+import reserving_ledger as ledger
+import reserving_lines
+import reserving_motor  # noqa: F401  (registers the motor strategy)
+from reserving_db import REASON_CODES, audit, connect, from_minor, to_minor
+
+logger = logging.getLogger(__name__)
+reserving_router = APIRouter(prefix="/api/reserving", tags=["Claims reserving"])
+
+
+# ── identity / roles ───────────────────────────────────────────────────────
+def role_of(conn, user_id: Optional[str]) -> Optional[str]:
+    """'actuary' (reserving role), 'adjuster' (an active analyst) or None. IDs are what the portals store at login."""
+    if not user_id:
+        return None
+    if conn.execute("SELECT 1 FROM reserving_users WHERE user_id = ? AND active = 1", (user_id,)).fetchone():
+        return "actuary"
+    if conn.execute("SELECT 1 FROM analysts WHERE analyst_id = ? AND active_status = 1", (user_id,)).fetchone():
+        return "adjuster"
+    return None
+
+
+def require_adjuster(conn, user_id: Optional[str]) -> str:
+    r = role_of(conn, user_id)
+    if r not in ("adjuster", "actuary"):
+        raise HTTPException(status_code=403, detail="Only an adjuster or the reserving role can set case reserves")
+    return r
+
+
+def require_actuary(conn, user_id: Optional[str]) -> None:
+    if role_of(conn, user_id) != "actuary":
+        raise HTTPException(status_code=403, detail="Only the reserving/actuarial role can change this")
+
+
+def lob_of(conn, claim_id: str) -> str:
+    row = conn.execute("SELECT line_of_business, policy_id FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
+    if not row:
+        meta = conn.execute("SELECT line_of_business FROM claim_reserving_meta WHERE claim_id = ?", (claim_id,)).fetchone()
+        if meta:
+            return meta["line_of_business"]
+        raise HTTPException(status_code=404, detail="Claim not found")
+    if row["line_of_business"]:
+        return row["line_of_business"]
+    try:
+        p = conn.execute("SELECT policy_type FROM policies WHERE policy_id = ?", (row["policy_id"],)).fetchone()
+    except Exception:  # noqa: BLE001  (no policies table: treat as motor, the only enabled line)
+        p = None
+    return (p["policy_type"] if p and p["policy_type"] else "motor")
+
+
+def strategy_for(conn, claim_id: str):
+    lob = lob_of(conn, claim_id)
+    st = reserving_lines.get_strategy(lob)
+    if not st:
+        raise HTTPException(status_code=400, detail=f"Reserving is not enabled for {lob} claims")
+    return st
+
+
+@reserving_router.get("/whoami")
+async def whoami(user_id: str):
+    with connect() as conn:
+        return {"user_id": user_id, "role": role_of(conn, user_id)}
+
+
+@reserving_router.get("/reason-codes")
+async def reason_codes():
+    return {"reason_codes": [{"code": k, "label": v} for k, v in REASON_CODES.items()], "enabled_lines": reserving_lines.enabled_lines()}
+
+
+# ── claim position ─────────────────────────────────────────────────────────
+def claim_summary(conn, claim_id: str) -> Dict:
+    st = strategy_for(conn, claim_id)
+    meta = conn.execute("SELECT * FROM claim_reserving_meta WHERE claim_id = ?", (claim_id,)).fetchone()
+    if not meta:
+        st.register_claim(conn, claim_id)
+        meta = conn.execute("SELECT * FROM claim_reserving_meta WHERE claim_id = ?", (claim_id,)).fetchone()
+    positions = [ledger.coverage_position(conn, claim_id, cov) for cov in st.coverages]
+    days = rdb.get_config(conn, "bi_review_days") or 90
+    reviews = []
+    for cov in st.coverages:
+        if cov == "BODILY_INJURY":
+            r = ledger.review_due(conn, claim_id, cov, int(days))
+            if r:
+                reviews.append(r)
+    seg = {"vehicle_class": meta["vehicle_class"], "region": meta["region"]}
+    suggestions = st.suggest_initial_reserves(conn, claim_id, seg)
+    totals = {k: sum(p[k] for p in positions) for k in ("case_reserve_minor", "paid_minor", "outstanding_minor", "incurred_minor")}
+    return {
+        "claim_id": claim_id,
+        "line_of_business": st.line_of_business,
+        "status": meta["status"],
+        "segment": seg,
+        "accident_month": meta["accident_month"],
+        "initial_confirmed": bool(meta["initial_confirmed_by"]),
+        "initial_confirmed_by": meta["initial_confirmed_by"],
+        "positions": positions,
+        "totals": totals,
+        "history": ledger.reserve_history(conn, claim_id),
+        "payments": ledger.payments_for(conn, claim_id),
+        "suggestions": suggestions,
+        "reviews_due": [r for r in reviews if r["due"]],
+        "currency": rdb.CURRENCY,
+    }
+
+
+@reserving_router.get("/claims/{claim_id}/summary")
+async def get_claim_summary(claim_id: str):
+    with connect() as conn:
+        return {"success": True, **claim_summary(conn, claim_id)}
+
+
+class ReserveBody(BaseModel):
+    coverage: str
+    amount: float
+    reason_code: str
+    set_by: str
+    note: Optional[str] = None
+    reserve_type: str = "CASE"
+
+
+@reserving_router.post("/claims/{claim_id}/reserves")
+async def set_reserve(claim_id: str, b: ReserveBody):
+    with connect() as conn:
+        st = strategy_for(conn, claim_id)
+        if b.reserve_type == "IBNR":
+            require_actuary(conn, b.set_by)
+        else:
+            require_adjuster(conn, b.set_by)
+        meta = conn.execute("SELECT status FROM claim_reserving_meta WHERE claim_id = ?", (claim_id,)).fetchone()
+        if meta and meta["status"] == "CLOSED":
+            raise HTTPException(status_code=409, detail="This claim is closed")
+        try:
+            eid = ledger.add_reserve(conn, claim_id=claim_id, coverage=b.coverage, amount_minor=to_minor(b.amount), set_by=b.set_by,
+                                     reason_code=b.reason_code, note=b.note, reserve_type=b.reserve_type,
+                                     line_of_business=st.line_of_business, allowed_coverages=st.coverages)
+        except ledger.LedgerError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"success": True, "event_id": eid, **claim_summary(conn, claim_id)}
+
+
+class ConfirmBody(BaseModel):
+    confirmed_by: str
+    reserves: Dict[str, float]    # coverage -> KES (the adjuster's final figures, which may equal the suggestion)
+
+
+@reserving_router.post("/claims/{claim_id}/confirm-initial")
+async def confirm_initial(claim_id: str, b: ConfirmBody):
+    """The adjuster's required initial reserve per coverage at registration (pre-filled, overridable)."""
+    with connect() as conn:
+        st = strategy_for(conn, claim_id)
+        require_adjuster(conn, b.confirmed_by)
+        if set(b.reserves) != set(st.coverages):
+            raise HTTPException(status_code=400, detail=f"An initial reserve is required for every coverage: {', '.join(st.coverages)}")
+        for cov, amount in b.reserves.items():
+            try:
+                ledger.add_reserve(conn, claim_id=claim_id, coverage=cov, amount_minor=to_minor(amount), set_by=b.confirmed_by,
+                                   reason_code="INITIAL_ADJUSTER", note="Confirmed at registration",
+                                   line_of_business=st.line_of_business, allowed_coverages=st.coverages)
+            except ledger.LedgerError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        conn.execute("UPDATE claim_reserving_meta SET initial_confirmed_by = ?, initial_confirmed_at = ? WHERE claim_id = ?",
+                     (b.confirmed_by, rdb.now_iso(), claim_id))
+        conn.commit()
+        return {"success": True, **claim_summary(conn, claim_id)}
+
+
+class PaymentBody(BaseModel):
+    coverage: str
+    amount: float
+    payee: str
+    recorded_by: str
+    kind: str = "PAYMENT"
+
+
+@reserving_router.post("/claims/{claim_id}/payments")
+async def record_payment(claim_id: str, b: PaymentBody):
+    with connect() as conn:
+        st = strategy_for(conn, claim_id)
+        require_adjuster(conn, b.recorded_by)
+        try:
+            pid = ledger.add_payment(conn, claim_id=claim_id, coverage=b.coverage, amount_minor=to_minor(b.amount), payee=b.payee,
+                                     recorded_by=b.recorded_by, kind=b.kind, line_of_business=st.line_of_business,
+                                     allowed_coverages=st.coverages)
+        except ledger.LedgerError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"success": True, "payment_id": pid, **claim_summary(conn, claim_id)}
+
+
+class CloseBody(BaseModel):
+    closed_by: str
+
+
+@reserving_router.post("/claims/{claim_id}/close")
+async def close(claim_id: str, b: CloseBody):
+    with connect() as conn:
+        st = strategy_for(conn, claim_id)
+        require_adjuster(conn, b.closed_by)
+        ledger.close_claim(conn, claim_id, b.closed_by, st.line_of_business, st.coverages)
+        return {"success": True, **claim_summary(conn, claim_id)}
