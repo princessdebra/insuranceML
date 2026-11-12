@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Optional
 
-from database import db_manager
+from database import db_manager, open_sqlite
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +75,7 @@ def set_db_path(path: Optional[str]) -> None:
 @contextmanager
 def connect() -> Iterator[sqlite3.Connection]:
     path = _db_path_override or db_manager.db_path
-    conn = sqlite3.connect(path)
+    conn = open_sqlite(path)
     conn.row_factory = sqlite3.Row
     try:
         yield conn

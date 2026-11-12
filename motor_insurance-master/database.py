@@ -1,6 +1,7 @@
 import sqlite3
 import json
 import logging
+import re
 from typing import Dict, List, Optional, Any
 from datetime import datetime
 import time
@@ -10,6 +11,68 @@ import uuid
 import hashlib
 
 logger = logging.getLogger(__name__)
+
+
+def apply_sqlite_pragmas(conn: sqlite3.Connection) -> sqlite3.Connection:
+    """Runtime settings every connection to the claims database must use.
+
+    busy_timeout first, so the journal-mode switch below also waits for a lock instead of failing
+    ("database is locked" after Python's 5 s default under concurrent writers). WAL lets readers
+    proceed during a write; synchronous=NORMAL is the recommended pairing for WAL.
+    foreign_keys is per-connection in SQLite and OFF by default.
+    """
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def open_sqlite(path) -> sqlite3.Connection:
+    """The one place the app opens a SQLite connection (single shared function for all call sites)."""
+    return apply_sqlite_pragmas(sqlite3.connect(str(path), timeout=30))
+
+
+# (table, columns) pairs behind the WHERE / ORDER BY clauses of the hot read paths. `claims` has no
+# status column: workflow status lives in claim_assignments.status and claim_status_history.
+HOT_PATH_INDEXES = [
+    ("claims", ("member_id",)),
+    ("claims", ("created_at",)),
+    ("claims", ("policy_id",)),
+    ("claims", ("filed_by_analyst_id",)),
+    ("claims", ("risk_level",)),
+    ("claim_assignments", ("claim_id",)),
+    ("claim_assignments", ("assessor_id", "assigned_at")),
+    ("claim_assignments", ("assigned_at",)),
+    ("claim_assignments", ("status",)),
+    ("claim_status_history", ("claim_id",)),
+    ("claim_tracking_data", ("claim_id",)),
+    ("claim_photos", ("claim_id",)),
+    ("policies", ("member_id",)),
+    ("coverage_checks", ("member_id",)),
+]
+
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def ensure_indexes(conn: sqlite3.Connection, specs=HOT_PATH_INDEXES) -> List[str]:
+    """CREATE INDEX IF NOT EXISTS for each (table, columns) spec whose table and columns exist.
+
+    Idempotent and additive; specs naming a missing table/column are skipped (older databases), never fatal.
+    Returns the names of indexes it ensured.
+    """
+    done = []
+    for table, cols in specs:
+        if not _IDENT.match(table) or not all(_IDENT.match(c) for c in cols):
+            raise ValueError(f"Unsafe index spec: {table} {cols}")
+        existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if not existing or not set(cols) <= existing:
+            continue
+        name = f"idx_{table}_{'_'.join(cols)}"
+        conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({', '.join(cols)})")
+        done.append(name)
+    return done
+
 
 class DatabaseManager:
     def __init__(self, db_path: str = "claims_database.db"):
@@ -598,13 +661,14 @@ class DatabaseManager:
                 except sqlite3.OperationalError as e:
                     logger.warning(f"Skipped {enrich_fn.__name__} — {e}")
 
+            ensure_indexes(conn)
             conn.commit()
             logger.info("Database initialized successfully")
     
     @contextmanager
     def get_connection(self):
         """Get database connection with automatic cleanup"""
-        conn = sqlite3.connect(self.db_path)
+        conn = open_sqlite(self.db_path)
         conn.row_factory = sqlite3.Row  # Enable dict-like access
         try:
             yield conn
@@ -1641,7 +1705,9 @@ class DatabaseManager:
         self,
         conn: sqlite3.Connection,
         assessor_id: str,
-        status: str = None
+        status: str = None,
+        limit: int = 500,
+        offset: int = 0,
     ) -> List[Dict]:
         """Get claims assigned to an assessor"""
         
@@ -1674,7 +1740,8 @@ class DatabaseManager:
             query += ' AND ca.status = ?'
             params.append(status)
         
-        query += ' ORDER BY ca.assigned_at DESC'
+        query += ' ORDER BY ca.assigned_at DESC LIMIT ? OFFSET ?'
+        params += [int(limit), int(offset)]
         
         cursor.execute(query, params)
         
@@ -2780,7 +2847,7 @@ class DatabaseManager:
             logger.error(f"Error fetching historical narrative corpus: {str(e)}")
             return []
 
-    def get_analyst_claims(self, analyst_id: str) -> List[Dict]:
+    def get_analyst_claims(self, analyst_id: str, limit: int = 500, offset: int = 0) -> List[Dict]:
         """Claims filed by this analyst on behalf of members (phoned-in claims)."""
         try:
             with self.get_connection() as conn:
@@ -2793,7 +2860,8 @@ class DatabaseManager:
                     LEFT JOIN members m ON c.member_id = m.member_id
                     WHERE c.filed_by_analyst_id = ?
                     ORDER BY c.created_at DESC
-                ''', (analyst_id,))
+                    LIMIT ? OFFSET ?
+                ''', (analyst_id, int(limit), int(offset)))
                 return [dict(row) for row in cursor.fetchall()]
         except Exception as e:
             logger.error(f"Error fetching claims filed by analyst {analyst_id}: {str(e)}")
@@ -2858,20 +2926,24 @@ class DatabaseManager:
     def cleanup_old_data(self, days: int = 30):
         """Clean up old data (useful for maintenance)"""
         try:
+            days = int(days)  # never interpolate caller-supplied text into SQL; int() raises on anything else
+            if days < 0:
+                raise ValueError("days must be >= 0")
+            modifier = f"-{days} days"
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 
                 # Clean up old processing logs
                 cursor.execute('''
                     DELETE FROM processing_logs 
-                    WHERE created_at < datetime('now', '-{} days')
-                '''.format(days))
+                    WHERE created_at < datetime('now', ?)
+                ''', (modifier,))
                 
                 # Clean up old metrics
                 cursor.execute('''
                     DELETE FROM system_metrics 
-                    WHERE recorded_at < datetime('now', '-{} days')
-                '''.format(days))
+                    WHERE recorded_at < datetime('now', ?)
+                ''', (modifier,))
                 
                 conn.commit()
                 logger.info(f"Cleaned up data older than {days} days")

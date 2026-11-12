@@ -1,4 +1,5 @@
 import sqlite3
+from database import open_sqlite
 import logging
 from pathlib import Path
 
@@ -175,8 +176,7 @@ def seed_class_mapping(conn: sqlite3.Connection):
 
 
 def run():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn = open_sqlite(DB_PATH)
     try:
         create_tables(conn)
         seed_friction_mu(conn)

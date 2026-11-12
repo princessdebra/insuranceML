@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Request, HTTPException, APIRouter, Form, UploadFile, Query, status
+from fastapi import Depends, FastAPI, Request, HTTPException, APIRouter, Form, UploadFile, Query, status
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,6 +16,7 @@ from schemas import ErrorResponseSchema
 from agents import PolicyCoverageChecker
 from database import db_manager
 import email_service
+import http_hardening as hh
 
 # Configure logging
 logging.basicConfig(
@@ -33,23 +34,31 @@ app = FastAPI(
     AI-powered motor insurance claims analysis and fraud detection system.
     """,
     version="1.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc"
+    # Off unless ENABLE_API_DOCS=true: the interactive docs hand attackers a full API map.
+    docs_url="/docs" if hh.docs_enabled() else None,
+    redoc_url="/redoc" if hh.docs_enabled() else None,
+    openapi_url="/openapi.json" if hh.docs_enabled() else None,
 )
 
-# Security middleware
+# Security middleware. add_middleware makes the LAST one added the outermost, so the order
+# outermost -> innermost is: request-id, CORS (so even 413/429 replies carry CORS headers),
+# trusted-host, max-body-size, default per-IP rate limit, then the routes.
+app.add_middleware(hh.DefaultRateLimitMiddleware)
+app.add_middleware(hh.MaxBodySizeMiddleware)
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=hh.allowed_hosts(),
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], 
+    allow_origins=hh.cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
 )
-
-app.add_middleware(
-    TrustedHostMiddleware,
-    allowed_hosts=["*"]
-)
+app.add_middleware(hh.RequestIdMiddleware)
+hh.install_error_handlers(app)
 
 app.include_router(claims_router)
 app.include_router(analysis_router)
@@ -65,7 +74,7 @@ from reserving_db import init_reserving
 app.include_router(reserving_router)
 init_reserving()
 
-@app.post("/check-coverage")
+@app.post("/check-coverage", dependencies=[Depends(hh.rate_limit("llm"))])
 async def check_coverage_before_claim(
     member_id: str = Form(...),
     claim_type: str = Form(...),  # motor/marine/domestic
@@ -183,7 +192,7 @@ async def check_coverage_before_claim(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/policy/ask")
+@app.post("/api/policy/ask", dependencies=[Depends(hh.rate_limit("llm"))])
 async def ask_policy_question(
     member_id: str = Form(..., description="Member/policy holder ID"),
     claim_type: str = Form("motor", description="motor/marine/domestic"),
@@ -304,7 +313,7 @@ async def list_all_assessors(
 
 # ANALYST ENDPOINTS
 
-@app.get("/api/analysts")
+@app.get("/api/analysts", dependencies=[Depends(hh.rate_limit("lookup"))])
 async def list_all_analysts(active_only: bool = Query(True)):
     """List all claims analysts (staff who file claims on members' behalf)."""
     try:
@@ -324,7 +333,7 @@ async def list_all_analysts(active_only: bool = Query(True)):
 
 
 @app.get("/analyst-claims")
-async def get_claims_filed_by_analyst(analyst_id: str):
+async def get_claims_filed_by_analyst(analyst_id: str, limit: int = Query(500, ge=1, le=2000), offset: int = Query(0, ge=0)):
     """
     **Analyst Dashboard: claims this analyst has filed on behalf of members**
 
@@ -333,8 +342,8 @@ async def get_claims_filed_by_analyst(analyst_id: str):
     contact instead of the field inspector.
     """
     try:
-        claims = db_manager.get_analyst_claims(analyst_id)
-        return {"success": True, "analyst_id": analyst_id, "total_claims": len(claims), "claims": claims}
+        claims = db_manager.get_analyst_claims(analyst_id, limit=limit, offset=offset)
+        return {"success": True, "analyst_id": analyst_id, "total_claims": len(claims), "claims": claims, "limit": limit, "offset": offset}
     except Exception as e:
         logger.error(f"Error fetching claims for analyst {analyst_id}: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -497,7 +506,9 @@ async def manually_assign_assessor(
 @app.get("/my-claims")
 async def get_my_assigned_claims(
     assessor_id: str,
-    status: Optional[str] = None  # pending/in_progress/completed
+    status: Optional[str] = None,  # pending/in_progress/completed
+    limit: int = Query(500, ge=1, le=2000),
+    offset: int = Query(0, ge=0),
 ):
     """
     **Assessor Dashboard: View assigned claims**
@@ -516,13 +527,15 @@ async def get_my_assigned_claims(
     """
     try:
         with db_manager.get_connection() as conn:
-            claims = db_manager.get_assessor_claims(conn, assessor_id, status)
+            claims = db_manager.get_assessor_claims(conn, assessor_id, status, limit=limit, offset=offset)
         
         return {
             "success": True,
             "assessor_id": assessor_id,
             "total_claims": len(claims),
-            "claims": claims
+            "claims": claims,
+            "limit": limit,
+            "offset": offset,
         }
         
     except Exception as e:
@@ -1026,28 +1039,31 @@ async def get_member_policies(member_id: str):
         policies = db_manager.get_member_policies(member_id)
         return {"success": True, "data": policies}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return hh.internal_error(e, shape="success")
 
 @app.get("/api/member/{member_id}/claims")
-async def get_member_claims(member_id: str):
-    """Get all claims for a member"""
+async def get_member_claims(member_id: str, limit: int = Query(200, ge=1, le=500), offset: int = Query(0, ge=0)):
+    """Get a member's claims, newest first. Paginated: `total` is the member's full claim count."""
     try:
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM claims WHERE member_id = ?", (member_id,))
+            total = cursor.fetchone()[0]
             cursor.execute('''
                 SELECT claim_id, policy_id, narrative, estimated_cost, 
                        location, accident_time, risk_level, created_at
                 FROM claims 
                 WHERE member_id = ?
                 ORDER BY created_at DESC
-            ''', (member_id,))
+                LIMIT ? OFFSET ?
+            ''', (member_id, limit, offset))
             
             rows = cursor.fetchall()
             claims = [dict(row) for row in rows]
             
-        return {"success": True, "data": claims, "total": len(claims)}
+        return {"success": True, "data": claims, "total": total, "limit": limit, "offset": offset}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return hh.internal_error(e, shape="success")
 
 
 @app.get("/api/member/{member_id}/stats")
@@ -1085,9 +1101,9 @@ async def get_member_stats(member_id: str):
             }
         }
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return hh.internal_error(e, shape="success")
    
-@app.get("/api/members/search")
+@app.get("/api/members/search", dependencies=[Depends(hh.rate_limit("lookup"))])
 async def search_members(q: str = Query(..., min_length=2, description="Name, phone, email, or member ID")):
     """
     **Look up a member for a staff-filed (phoned-in) claim**
@@ -1206,7 +1222,7 @@ async def create_policy(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/member/{member_id}")
+@app.get("/api/member/{member_id}", dependencies=[Depends(hh.rate_limit("lookup"))])
 async def get_member_info(member_id: str):
     """Get member information with policies, claims and stats"""
     try:
@@ -1256,7 +1272,7 @@ async def get_member_info(member_id: str):
             }
         }
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        return hh.internal_error(e, shape="success")
     
 # Mount static files
 if os.path.exists("static"):
@@ -1290,31 +1306,7 @@ async def health_simple():
         "system": "Old Mutual Motor Underwriting AI"
     }
 
-# Custom exception handlers
-from fastapi.responses import JSONResponse
-
-@app.exception_handler(ValueError)
-async def value_error_handler(request: Request, exc: ValueError):
-    """Handle validation errors"""
-    return JSONResponse(
-        status_code=400,
-        content={
-            "error": "validation_error",
-            "message": str(exc)
-        }
-    )
-
-@app.exception_handler(Exception)
-async def general_exception_handler(request: Request, exc: Exception):
-    """Handle general exceptions"""
-    logger.error(f"Unexpected error: {str(exc)}")
-    return JSONResponse(
-        status_code=500,
-        content={
-            "error": "internal_server_error",
-            "message": "An unexpected error occurred"
-        }
-    )
+# Exception handlers live in http_hardening.install_error_handlers (called near the top of this file).
 
 # Development server
 if __name__ == "__main__":
@@ -1322,7 +1314,7 @@ if __name__ == "__main__":
     
     print("Old Mutual Motor Underwriting AI - Demo Server")
     print("AI-powered fraud detection for Kenyan motor insurance")
-    print("Starting server on http://localhost:8000")
+    print(f"Starting server on http://{os.environ.get('API_HOST', '127.0.0.1')}:{os.environ.get('API_PORT', '8000')}")
     print("")
     print("Key Features:")
     print("   • Photo Intelligence: Duplicate detection, manipulation analysis")
@@ -1340,8 +1332,8 @@ if __name__ == "__main__":
     
     uvicorn.run(
         "main:app", 
-        host="0.0.0.0", 
-        port=8000, 
-        reload=True,
+        host=os.environ.get("API_HOST", "127.0.0.1"),
+        port=int(os.environ.get("API_PORT", "8000")),
+        reload=hh.env_bool("API_RELOAD", False),  # dev only; was hardcoded True
         log_level="info"
     )

@@ -2,9 +2,10 @@
 import logging
 from typing import Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+import http_hardening as hh
 import reserving_db as rdb
 import reserving_ledger as ledger
 import reserving_lines
@@ -63,7 +64,7 @@ def strategy_for(conn, claim_id: str):
     return st
 
 
-@reserving_router.get("/whoami")
+@reserving_router.get("/whoami", dependencies=[Depends(hh.rate_limit("lookup"))])
 async def whoami(user_id: str):
     with connect() as conn:
         return {"user_id": user_id, "role": role_of(conn, user_id)}

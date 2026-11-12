@@ -138,6 +138,9 @@ def open_case(conn: sqlite3.Connection, claim_id: str, user_id: str, claimant_na
     return case_view(conn, claim_id)
 
 
+_SETTABLE_COLUMNS = frozenset(VALUATION_FIELDS) | {"fault_pct", "liability_note", "claimant_name", "injury_description"}
+
+
 def update_valuation(conn: sqlite3.Connection, claim_id: str, user_id: str, fields: Dict) -> Dict:
     case = get_case(conn, claim_id)
     if not case:
@@ -161,6 +164,9 @@ def update_valuation(conn: sqlite3.Connection, claim_id: str, user_id: str, fiel
             args.append(str(v))
     if not sets:
         raise InjuryError("Nothing to update")
+    # Defence in depth: only these fixed column names may ever be interpolated into the SET clause.
+    if not all(c.split(" = ")[0] in _SETTABLE_COLUMNS for c in sets):
+        raise InjuryError("Unsupported field")
     args += [now_iso(), claim_id]
     conn.execute(f"UPDATE injury_case SET {', '.join(sets)}, updated_at = ? WHERE claim_id = ?", args)
     audit(conn, user_id, "INJURY_VALUATION_UPDATED", claim_id, case, fields)

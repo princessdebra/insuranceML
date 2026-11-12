@@ -4,6 +4,7 @@ Run: python seed_db.py
 """
 
 import sqlite3
+from database import open_sqlite
 import json
 import random
 from datetime import datetime, timedelta
@@ -12,7 +13,7 @@ import uuid
 DB_PATH = "claims_database.db"
 
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = open_sqlite(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 

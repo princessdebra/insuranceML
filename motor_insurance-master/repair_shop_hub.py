@@ -14,10 +14,11 @@ import uuid
 from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple
 
-from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel
 
-from database import db_manager
+import http_hardening as hh
+from database import db_manager, ensure_indexes
 import repair_shop_seed as seed
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,8 @@ def init_hub() -> None:
                 (r["shop_id"], r["name"], r["location"], r["phone"], r["town"], r["area"], r["latitude"],
                  r["longitude"], "available", "Accident repair, panel beating and spray painting", r["source"], r["source_url"]),
             )
+        ensure_indexes(conn, [("chat_threads", ("analyst_id",)), ("chat_threads", ("claim_id",)),
+                              ("repair_shop_appointments", ("thread_id",)), ("repair_shop_appointments", ("claim_id",))])
         conn.commit()
 
 
@@ -345,7 +348,7 @@ def _get_or_create_thread(conn, claim_id: str, shop_id: str, analyst_id: str, ki
 
 
 # ── directory ──────────────────────────────────────────────────────────────
-@hub_router.get("/shops")
+@hub_router.get("/shops", dependencies=[Depends(hh.rate_limit("lookup"))])
 async def list_shops(claim_id: Optional[str] = None, q: Optional[str] = None, town: Optional[str] = None, limit: Optional[int] = None):
     """Active repair shops. With claim_id they're ranked by distance from where that accident happened."""
     with db_manager.get_connection() as conn:
@@ -776,9 +779,12 @@ class MarkReadBody(BaseModel):
 async def mark_notifications_read(body: MarkReadBody):
     with db_manager.get_connection() as conn:
         if body.notif_ids:
-            q = ",".join("?" * len(body.notif_ids))
+            if len(body.notif_ids) > 500:
+                raise HTTPException(status_code=400, detail="Too many notification ids (max 500)")
+            ids = [int(i) for i in body.notif_ids]  # ids are interpolated only as "?" placeholders, values stay bound
+            q = ",".join("?" * len(ids))
             conn.execute(f"UPDATE hub_notifications SET read_at = ? WHERE recipient_role = ? AND recipient_id = ? AND notif_id IN ({q})",
-                         [_now(), body.role, body.user_id, *body.notif_ids])
+                         [_now(), body.role, body.user_id, *ids])
         else:
             conn.execute("UPDATE hub_notifications SET read_at = ? WHERE recipient_role = ? AND recipient_id = ? AND read_at IS NULL",
                          (_now(), body.role, body.user_id))
@@ -830,7 +836,7 @@ async def hub_socket(ws: WebSocket, role: str, user_id: str):
 
 
 # ── SIU escalation ─────────────────────────────────────────────────────────
-@hub_router.get("/siu/team")
+@hub_router.get("/siu/team", dependencies=[Depends(hh.rate_limit("lookup"))])
 async def siu_team():
     with db_manager.get_connection() as conn:
         return {"success": True, "members": _rows(conn.execute("SELECT member_id, name, email FROM siu_team WHERE active = 1 ORDER BY member_id"))}

@@ -29,6 +29,8 @@ from database import db_manager
 import ai_rol
 import business_rules
 import devserver_watchdog
+import http_hardening as hh
+from upload_security import read_upload
 import email_service
 import os
  
@@ -434,7 +436,7 @@ async def _process_repairshop_analysis_background(
         logger.error(traceback.format_exc())
 
 
-@analysis_router.post("/intake/assess-narrative")
+@analysis_router.post("/intake/assess-narrative", dependencies=[Depends(hh.rate_limit("llm"))])
 async def assess_narrative_completeness(
     narrative: str = Form(..., description="Claimant's narrative so far"),
     claim_type: str = Form("", description="motor / marine / domestic"),
@@ -783,7 +785,7 @@ async def _reprocess_claim_after_late_photos_background(claim_id: str):
         logger.error(traceback.format_exc())
 
 
-@analysis_router.post("/speech-to-text")
+@analysis_router.post("/speech-to-text", dependencies=[Depends(hh.rate_limit("llm"))])
 async def speech_to_text(
     audio: UploadFile = File(..., description="Recorded audio clip (webm/mp4/ogg/wav from MediaRecorder)"),
     language: str = Form("en", description="'en' or 'sw' (Swahili)"),
@@ -797,7 +799,7 @@ async def speech_to_text(
     browser) and uploads the clip here.
     """
     try:
-        content = await audio.read()
+        content, audio.filename = await read_upload(audio, kinds=("audio",), max_mb=15)
         if len(content) > 15 * 1024 * 1024:
             raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Recording exceeds 15MB limit")
         if not content:
@@ -841,7 +843,7 @@ async def get_damage_decisions(claim_id: str):
     return {"success": True, "decisions": decisions}
 
 
-@analysis_router.post("/documents/upload")
+@analysis_router.post("/documents/upload", dependencies=[Depends(hh.rate_limit("llm"))])
 async def upload_and_ocr_document(
     background_tasks: BackgroundTasks,
     claim_id: str = Form(...),
@@ -874,7 +876,7 @@ async def upload_and_ocr_document(
         if not looks_like_image:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File must be an image")
 
-        content = await file.read()
+        content, file.filename = await read_upload(file, kinds=("image",), max_mb=10)
         if len(content) > 10 * 1024 * 1024:
             raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="File exceeds 10MB limit")
 
@@ -936,7 +938,7 @@ _CLAIM_FORM_SCHEMA_BY_CLAIM_TYPE = {
 }
 
 
-@analysis_router.post("/claim-form/extract")
+@analysis_router.post("/claim-form/extract", dependencies=[Depends(hh.rate_limit("llm"))])
 async def extract_claim_form(
     analyst_id: str = Form(..., description="Analyst performing the extraction, for logging"),
     files: List[UploadFile] = File(..., description="One image per page of the filled paper claim form, OR a single multi-page PDF"),
@@ -982,7 +984,7 @@ async def extract_claim_form(
             is_pdf = f.content_type == "application/pdf" or (f.filename or "").lower().endswith(".pdf")
             if not is_pdf and not (f.content_type and f.content_type.startswith("image/")):
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{f.filename} must be an image or a PDF")
-            content = await f.read()
+            content, f.filename = await read_upload(f, kinds=("image", "pdf"), max_mb=20)
             if len(content) > 20 * 1024 * 1024:
                 raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=f"{f.filename} exceeds 20MB")
 
@@ -1074,7 +1076,7 @@ async def upload_tracking_data(
     try:
         if len(file.filename or "") == 0:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File must have a filename")
-        content = await file.read()
+        content, file.filename = await read_upload(file, kinds=("text",), max_mb=10)
         if len(content) > 10 * 1024 * 1024:
             raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="File exceeds 10MB limit")
 
@@ -1224,7 +1226,7 @@ async def lookup_claim(claim_id: str):
 
 
 @analysis_router.get("/claims/list")
-async def list_all_claims(limit: int = Query(300, description="Max claims to return, most recent first")):
+async def list_all_claims(limit: int = Query(300, ge=1, le=1000, description="Max claims to return, most recent first")):
     """
     **Every claim in the system, lightweight -- backs the analyst dashboard's
     claim picker**
@@ -1347,7 +1349,7 @@ async def add_claim_photos(
         for photo in photos:
             if not photo.content_type or not photo.content_type.startswith('image/'):
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{photo.filename} is not a valid image")
-            content = await photo.read()
+            content, photo.filename = await read_upload(photo, kinds=("image",), max_mb=10)
             if len(content) > 10 * 1024 * 1024:
                 raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=f"{photo.filename} exceeds 10MB limit")
 
@@ -1653,7 +1655,7 @@ async def submit_member_claim(
                     detail=f"File {photo.filename} is not a valid image"
                 )
  
-            content = await photo.read()
+            content, photo.filename = await read_upload(photo, kinds=("image",), max_mb=10)
  
             if len(content) > 10 * 1024 * 1024:
                 raise HTTPException(
@@ -1684,7 +1686,7 @@ async def submit_member_claim(
         # police were involved -- see /api/analysis/documents/upload.)
         id_document_data = None
         if id_document:
-            id_document_data = (await id_document.read(), id_document.filename)
+            id_document_data = await read_upload(id_document, kinds=("image",), max_mb=10)
 
         parsed_structured_details: Dict[str, Any] = {}
         if structured_details:
@@ -1836,7 +1838,7 @@ async def submit_assessor_report(
                     detail=f"File {photo.filename} is not a valid image"
                 )
  
-            content = await photo.read()
+            content, photo.filename = await read_upload(photo, kinds=("image",), max_mb=10)
  
             if len(content) > 10 * 1024 * 1024:
                 raise HTTPException(
@@ -1864,11 +1866,11 @@ async def submit_assessor_report(
 
         garage_quote_data = None
         if garage_quote:
-            garage_quote_data = (await garage_quote.read(), garage_quote.filename)
+            garage_quote_data = await read_upload(garage_quote, kinds=("image",), max_mb=10)
 
         id_document_data = None
         if id_document:
-            id_document_data = (await id_document.read(), id_document.filename)
+            id_document_data = await read_upload(id_document, kinds=("image",), max_mb=10)
 
         member_photos_from_db = db_manager.get_photos_by_claim_and_party(claim_id, 'member')
         member_photo_data = [(p['file_data'], p['filename']) for p in member_photos_from_db]
@@ -1985,7 +1987,7 @@ async def submit_repair_shop_estimate(
                     detail=f"File {photo.filename} is not a valid image"
                 )
  
-            content = await photo.read()
+            content, photo.filename = await read_upload(photo, kinds=("image",), max_mb=10)
  
             if len(content) > 10 * 1024 * 1024:
                 raise HTTPException(
@@ -2843,7 +2845,7 @@ async def get_claim_recipients(claim_id: str):
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
 
-@analysis_router.post("/admin/claim/{claim_id}/ai-draft-message")
+@analysis_router.post("/admin/claim/{claim_id}/ai-draft-message", dependencies=[Depends(hh.rate_limit("llm"))])
 async def ai_draft_claim_message(
     claim_id: str,
     recipient_type: str = Form(..., description="member / assessor / analyst / repair_shop"),
@@ -2977,7 +2979,7 @@ def _impact_tier(pct: float) -> str:
     return "low"
 
 
-@analysis_router.post("/admin/claim/{claim_id}/explain-risk-score")
+@analysis_router.post("/admin/claim/{claim_id}/explain-risk-score", dependencies=[Depends(hh.rate_limit("llm"))])
 async def explain_risk_score(
     claim_id: str,
     risk_breakdown: str = Form(..., description="JSON string of the claim's risk_breakdown object, as already shown on screen"),
@@ -4221,7 +4223,9 @@ async def get_database_status():
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
             tables_info = {}
-            for table in ['claims', 'claim_photos', 'system_metrics', 'processing_logs']:
+            # Whitelist: table names can't be bound as SQL parameters, so only these literals may be interpolated.
+            _STATUS_TABLES = ('claims', 'claim_photos', 'system_metrics', 'processing_logs')
+            for table in _STATUS_TABLES:
                 cursor.execute(f'SELECT COUNT(*) FROM {table}')
                 count = cursor.fetchone()[0]
                 tables_info[table] = {"record_count": count}
