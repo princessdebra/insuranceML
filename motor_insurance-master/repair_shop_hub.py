@@ -17,7 +17,10 @@ from typing import Dict, List, Optional, Set, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel
 
+import auth
 import http_hardening as hh
+from access_control import enforcement_mode
+from auth import AuthError
 from database import db_manager, ensure_indexes
 import repair_shop_seed as seed
 
@@ -793,11 +796,31 @@ async def mark_notifications_read(body: MarkReadBody):
 
 
 # ── websocket ──────────────────────────────────────────────────────────────
+def _ws_is_member(thread_id: str, role: str, uid: str) -> bool:
+    with db_manager.get_connection() as conn:
+        t = _participants(conn, thread_id or "")
+        return bool(t) and _is_member(t, role, uid)
+
+
 @hub_router.websocket("/ws/{role}/{user_id}")
-async def hub_socket(ws: WebSocket, role: str, user_id: str):
+async def hub_socket(ws: WebSocket, role: str, user_id: str, ticket: Optional[str] = Query(None)):
     if role not in ("analyst", "repair_shop", "assessor", "siu"):
         await ws.close(code=4400)
         return
+    # Identity comes from a one-time ticket (POST /auth/ws-ticket), never from the URL: the URL's role/user_id
+    # must match what the ticket was issued to, otherwise anyone could connect as any analyst or shop.
+    try:
+        principal = auth.consume_ws_ticket(ticket or "")
+        if principal.role != role or principal.ref_id.upper() != user_id.upper():
+            raise AuthError("Ticket does not match this identity")
+        user_id = principal.ref_id
+    except AuthError as e:
+        if enforcement_mode() == "report":
+            logger.warning("ws[report-only]: unauthenticated socket for %s/%s: %s", role, user_id, e.public)
+        else:
+            logger.warning("ws: rejected socket for %s/%s: %s", role, user_id, e.public)
+            await ws.close(code=4401)
+            return
     await manager.connect(role, user_id, ws)
     try:
         while True:
@@ -807,6 +830,9 @@ async def hub_socket(ws: WebSocket, role: str, user_id: str):
                 await ws.send_json({"type": "pong"})
             elif kind == "focus":
                 tid = data.get("thread_id")
+                if tid and not _ws_is_member(tid, role, user_id):
+                    await ws.send_json({"type": "error", "detail": "Not part of this conversation"})
+                    continue
                 manager.focus[ws] = tid
                 if tid and role in ("analyst", "repair_shop", "siu"):
                     await _read_and_broadcast(tid, role, user_id)
@@ -826,6 +852,9 @@ async def hub_socket(ws: WebSocket, role: str, user_id: str):
                             await manager.send(orole, oid, {"type": "typing", "thread_id": t["thread_id"], "from_role": role,
                                                              "typing": bool(data.get("typing", True))})
             elif kind == "read" and role in ("analyst", "repair_shop", "siu"):
+                if not _ws_is_member(data.get("thread_id", ""), role, user_id):
+                    await ws.send_json({"type": "error", "detail": "Not part of this conversation"})
+                    continue
                 await _read_and_broadcast(data.get("thread_id", ""), role, user_id)
     except WebSocketDisconnect:
         pass

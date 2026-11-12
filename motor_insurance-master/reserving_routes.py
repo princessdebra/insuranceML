@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 import http_hardening as hh
+from access_control import current_principal
 import reserving_db as rdb
 import reserving_ledger as ledger
 import reserving_lines
@@ -18,9 +19,19 @@ reserving_router = APIRouter(prefix="/api/reserving", tags=["Claims reserving"])
 
 # ── identity / roles ───────────────────────────────────────────────────────
 def role_of(conn, user_id: Optional[str]) -> Optional[str]:
-    """'actuary' (reserving role), 'adjuster' (an active analyst) or None. IDs are what the portals store at login."""
+    """'actuary' (reserving role), 'adjuster' (an active analyst) or None.
+
+    When the request carries an authenticated principal (always, unless AUTH_ENFORCEMENT=report), the role comes
+    from the verified token and the caller-supplied id must be the caller's own: a body field can no longer
+    claim someone else's role. The database lookup below is only the fallback for code paths with no request.
+    """
     if not user_id:
         return None
+    principal = current_principal.get()
+    if principal is not None:
+        if str(user_id).strip().upper() != principal.ref_id.upper():
+            return None
+        return {"actuary": "actuary", "analyst": "adjuster"}.get(principal.role)
     if conn.execute("SELECT 1 FROM reserving_users WHERE user_id = ? AND active = 1", (user_id,)).fetchone():
         return "actuary"
     if conn.execute("SELECT 1 FROM analysts WHERE analyst_id = ? AND active_status = 1", (user_id,)).fetchone():

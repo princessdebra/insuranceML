@@ -17,6 +17,9 @@ from agents import PolicyCoverageChecker
 from database import db_manager
 import email_service
 import http_hardening as hh
+import auth
+from access_control import enforce_access
+from auth_routes import auth_router
 
 # Configure logging
 logging.basicConfig(
@@ -38,6 +41,8 @@ app = FastAPI(
     docs_url="/docs" if hh.docs_enabled() else None,
     redoc_url="/redoc" if hh.docs_enabled() else None,
     openapi_url="/openapi.json" if hh.docs_enabled() else None,
+    # Default deny: every route needs a valid token AND an entry in access_control.POLICY (or PUBLIC_ROUTES).
+    dependencies=[Depends(enforce_access)],
 )
 
 # Security middleware. add_middleware makes the LAST one added the outermost, so the order
@@ -73,6 +78,9 @@ from reserving_routes import reserving_router
 from reserving_db import init_reserving
 app.include_router(reserving_router)
 init_reserving()
+
+app.include_router(auth_router)
+auth.init_auth()
 
 @app.post("/check-coverage", dependencies=[Depends(hh.rate_limit("llm"))])
 async def check_coverage_before_claim(
