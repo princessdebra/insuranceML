@@ -33,6 +33,37 @@ def open_sqlite(path) -> sqlite3.Connection:
     return apply_sqlite_pragmas(sqlite3.connect(str(path), timeout=30))
 
 
+_EVIDENCE_TABLES = ("claim_photo_files", "claim_documents", "claim_tracking_data")
+
+
+def legacy_evidence_ids_allowed() -> bool:
+    """Migration switch (S4): sequential integer evidence ids keep working until ALLOW_LEGACY_EVIDENCE_IDS=false."""
+    import os
+    return os.environ.get("ALLOW_LEGACY_EVIDENCE_IDS", "true").strip().lower() in ("1", "true", "yes", "on")
+
+
+def ensure_evidence_public_ids(conn: sqlite3.Connection) -> None:
+    """Opaque ids for evidence rows (photos, documents, tracking files).
+
+    Integer ids are guessable and sequential. Each row also gets a random 128-bit `public_id`; a trigger fills it for
+    every insert path, existing rows are back-filled once, and the old integer ids keep working (they are now
+    protected by ownership checks in access_control.py). Idempotent; skips tables that don't exist yet.
+    """
+    for table in _EVIDENCE_TABLES:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if not cols:
+            continue
+        if "public_id" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN public_id TEXT")
+        conn.execute(f"UPDATE {table} SET public_id = lower(hex(randomblob(16))) WHERE public_id IS NULL")
+        conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_public_id ON {table} (public_id)")
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS trg_{table}_public_id AFTER INSERT ON {table} WHEN NEW.public_id IS NULL "
+            f"BEGIN UPDATE {table} SET public_id = lower(hex(randomblob(16))) WHERE rowid = NEW.rowid; END"
+        )
+    conn.commit()
+
+
 # (table, columns) pairs behind the WHERE / ORDER BY clauses of the hot read paths. `claims` has no
 # status column: workflow status lives in claim_assignments.status and claim_status_history.
 HOT_PATH_INDEXES = [
@@ -661,6 +692,7 @@ class DatabaseManager:
                 except sqlite3.OperationalError as e:
                     logger.warning(f"Skipped {enrich_fn.__name__} — {e}")
 
+            ensure_evidence_public_ids(conn)
             ensure_indexes(conn)
             conn.commit()
             logger.info("Database initialized successfully")
@@ -2061,7 +2093,7 @@ class DatabaseManager:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 query = '''
-                    SELECT id, claim_id, party, document_type, filename, raw_text,
+                    SELECT id, public_id, claim_id, party, document_type, filename, raw_text,
                            parsed_fields, extraction_confidence, extraction_method, uploaded_at,
                            corrected_fields, corrected_by, corrected_at
                     FROM claim_documents
@@ -2091,6 +2123,33 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error retrieving documents for claim {claim_id}: {str(e)}")
             return []
+
+    def public_id_of(self, table: str, row_id: int) -> Optional[str]:
+        if table not in _EVIDENCE_TABLES:
+            raise ValueError("unknown evidence table")
+        with self.get_connection() as conn:
+            try:
+                row = conn.execute(f"SELECT public_id FROM {table} WHERE id = ?", (row_id,)).fetchone()
+            except sqlite3.OperationalError:
+                return None
+        return row["public_id"] if row else None
+
+    def resolve_evidence_id(self, table: str, ident) -> Optional[int]:
+        """Integer row id for an evidence row given either its public_id or its legacy integer id."""
+        if table not in _EVIDENCE_TABLES:
+            raise ValueError("unknown evidence table")
+        sqls = [f"SELECT id FROM {table} WHERE public_id = ?"]
+        if legacy_evidence_ids_allowed():
+            sqls.append(f"SELECT id FROM {table} WHERE id = ?")
+        with self.get_connection() as conn:
+            for sql in sqls:
+                try:
+                    row = conn.execute(sql, (str(ident),)).fetchone()
+                except sqlite3.OperationalError:  # public_id not migrated yet
+                    continue
+                if row:
+                    return row["id"]
+        return None
 
     def get_document_by_id(self, document_id: int) -> Optional[Dict]:
         """Fetch a single document row (for ownership checks before allowing a correction)."""
@@ -2192,7 +2251,7 @@ class DatabaseManager:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 query = '''
-                    SELECT id, claim_id, party, data_type, filename, parsed_summary, uploaded_at
+                    SELECT id, public_id, claim_id, party, data_type, filename, parsed_summary, uploaded_at
                     FROM claim_tracking_data
                     WHERE claim_id = ?
                 '''
@@ -2324,7 +2383,7 @@ class DatabaseManager:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 query = '''
-                    SELECT id, claim_id, filename, party, file_size, content_type, uploaded_at, uploaded_by
+                    SELECT id, public_id, claim_id, filename, party, file_size, content_type, uploaded_at, uploaded_by
                     FROM claim_photo_files
                     WHERE claim_id = ?
                 '''

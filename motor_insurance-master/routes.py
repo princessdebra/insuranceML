@@ -1025,7 +1025,7 @@ async def extract_claim_form(
 
 
 @analysis_router.get("/documents/{document_id}/file")
-async def get_document_file(document_id: int):
+async def get_document_file(document_id: str):
     """
     **Serve the raw image bytes of an uploaded document, for inline viewing**
 
@@ -1035,6 +1035,9 @@ async def get_document_file(document_id: int):
     what OCR read against the real document.
     """
     try:
+        document_id = db_manager.resolve_evidence_id("claim_documents", document_id)
+        if document_id is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document file not found")
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -1138,9 +1141,12 @@ async def list_tracking_data(claim_id: str, party: Optional[str] = Query(None)):
 
 
 @analysis_router.get("/tracking-data/{tracking_id}/file")
-async def get_tracking_data_file(tracking_id: int):
+async def get_tracking_data_file(tracking_id: str):
     """**Download the raw AIS/GPS/telematics/temperature-log file** attached via /tracking-data."""
     try:
+        tracking_id = db_manager.resolve_evidence_id("claim_tracking_data", tracking_id)
+        if tracking_id is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tracking file not found")
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -1162,7 +1168,7 @@ async def get_tracking_data_file(tracking_id: int):
 
 
 @analysis_router.get("/photos/{photo_id}/file")
-async def get_photo_file(photo_id: int):
+async def get_photo_file(photo_id: str):
     """
     **Serve the raw image bytes of an uploaded claim photo, for inline viewing**
 
@@ -1171,6 +1177,9 @@ async def get_photo_file(photo_id: int):
     itself. This lets the UI put a real <img> next to that metadata.
     """
     try:
+        photo_id = db_manager.resolve_evidence_id("claim_photo_files", photo_id)
+        if photo_id is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo file not found")
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -1358,7 +1367,7 @@ async def add_claim_photos(
                 file_data=content, content_type=photo.content_type,
                 uploaded_by=uploader_id,
             )
-            stored.append({"photo_id": photo_id, "filename": photo.filename})
+            stored.append({"photo_id": photo_id, "public_id": db_manager.public_id_of("claim_photo_files", photo_id), "filename": photo.filename})
 
         if stored:
             if _maybe_start_deferred_analysis(claim_id, background_tasks) is None:
@@ -1527,7 +1536,7 @@ async def member_update_claim_fields(
 
 @analysis_router.post("/documents/{document_id}/correct")
 async def correct_document(
-    document_id: int,
+    document_id: str,
     corrected_fields: str = Form(..., description="JSON object of corrected field values"),
     corrected_by: str = Form(..., description="member_id or assessor_id making the correction"),
 ):
@@ -1545,7 +1554,8 @@ async def correct_document(
     ran against the original OCR output at submission time.
     """
     try:
-        doc = db_manager.get_document_by_id(document_id)
+        document_id = db_manager.resolve_evidence_id("claim_documents", document_id)
+        doc = db_manager.get_document_by_id(document_id) if document_id is not None else None
         if not doc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
 
@@ -2746,7 +2756,7 @@ async def get_admin_claim_details(claim_id: str):
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute('''
-                SELECT id, filename, party, file_size, content_type, uploaded_at
+                SELECT id, public_id, filename, party, file_size, content_type, uploaded_at
                 FROM claim_photo_files WHERE claim_id = ? ORDER BY uploaded_at ASC
             ''', (claim_id,))
             photos = [dict(row) for row in cursor.fetchall()]
