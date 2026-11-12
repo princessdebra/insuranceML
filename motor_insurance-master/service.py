@@ -328,6 +328,7 @@ class PhotoAnalysisService:
         claim_id: str,
         party: str = "member",
         narrative_context: str = "",
+        claim_type: str = "motor",
     ) -> PhotoAnomalySchema:
         """Comprehensive photo analysis for fraud detection using Gemini Vision with database integration"""
  
@@ -407,6 +408,14 @@ class PhotoAnalysisService:
                 anomalies.extend(fallback_analysis["anomalies"])
                 risk_score += fallback_analysis["risk_score"]
 
+            # The damage detector, part naming and vehicle scan are all
+            # car-specific -- on a Marine claim's yacht photo they reported
+            # "damaged front bumper and front left fender". Non-motor photos
+            # keep only the generic checks (duplicates, editing, EXIF, lighting).
+            is_motor = claim_type == "motor"
+            if not is_motor:
+                photo_detections = []
+
             # Trained-model-only severity read, independent of the vision LLM
             # (see `_cv_severity_from_detections` docstring for why this matters
             # for cross-checking a party's own claimed measurements).
@@ -452,17 +461,29 @@ class PhotoAnalysisService:
                             f"showing {identified['damage_description']}. {det['reason']}"
                         )
 
-            # ── Whole-photo multi-zone scan ──────────────────────────────────────
+            # ── Per-vehicle damage scan ─────────────────────────────────────────
             # Complements the YOLO-anchored detections above (which only ever
-            # cover regions the trained detector itself flagged) with a
-            # broader pass that can name several distinct damaged parts per
-            # photo -- closer to the multi-part damage-report style this was
-            # built to match, rather than one region at a time.
-            is_damage_photo = await part_identifier.classify_photo_purpose(image_data)
-            damage_zones = await part_identifier.scan_all_damage_zones(image_data, is_damage_photo=is_damage_photo)
+            # cover regions the trained detector itself flagged): each vehicle
+            # in the photo is cropped, upscaled and scanned for damaged parts,
+            # its plate read, and the photo summarised. Zones the YOLO
+            # detections back are marked corroborated; the rest need assessor
+            # confirmation.
+            if is_motor:
+                is_damage_photo = await part_identifier.classify_photo_purpose(image_data)
+                vehicle_analysis = await part_identifier.analyze_vehicles_in_photo(
+                    image_data, is_damage_photo=is_damage_photo, detections=detections_with_recommendations,
+                    narrative=narrative_context,
+                )
+            else:
+                is_damage_photo = True  # location-clue extraction below is motor-only too
+                vehicle_analysis = {"damage_zones": [], "unverified_damage_zones": [], "vehicles": [], "collision_summary": None}
+            damage_zones = vehicle_analysis["damage_zones"]
+            part_identifier.align_detection_components(
+                detections_with_recommendations, vehicle_analysis["vehicles"], *image.size,
+            )
 
             # ── Same-photo front/rear contradiction check ─────────────────────
-            # scan_all_damage_zones can name several parts per photo, and it
+            # The vehicle scan can name several parts per photo, and it
             # sometimes gets one of them wrong -- confirmed on a real claim: a
             # clearly rear-view photo (visible number plate, taillamp) got one
             # zone correctly named "Rear Left Fender" and a second, adjacent
@@ -481,7 +502,7 @@ class PhotoAnalysisService:
             # there's no reliable signal to prefer one over the other.
             _FRONT_REAR_HINT = {
                 "front bumper": "front", "rear bumper": "rear",
-                "bonnet/hood": "front", "boot/trunk": "rear",
+                "bonnet/hood": "front", "boot/trunk": "rear", "rear door/tailgate": "rear",
                 "front left fender": "front", "front right fender": "front",
                 "rear left fender": "rear", "rear right fender": "rear",
                 "windscreen": "front", "rear windscreen": "rear",
@@ -497,40 +518,53 @@ class PhotoAnalysisService:
                 "headlight-damage": "front", "taillight-damage": "rear",
                 "glass-crack-windscreen-front": "front", "glass-crack-windscreen-rear": "rear",
             }
+            # Checked per vehicle: in a two-vehicle photo, front damage on one
+            # car and rear damage on the other is the normal rear-end pattern,
+            # not a contradiction. YOLO's side only gets precedence when the
+            # photo has a single vehicle, since its detections aren't
+            # attributed to a vehicle.
             if damage_zones:
                 yolo_sides = {_YOLO_CLASS_SIDE[d["class"]] for d in detections_with_recommendations if d.get("class") in _YOLO_CLASS_SIDE}
                 yolo_side = yolo_sides.pop() if len(yolo_sides) == 1 else None  # None if YOLO found nothing side-specific, or disagrees with itself
+                zones_by_vehicle: Dict[Any, List[Dict[str, Any]]] = {}
+                for z in damage_zones:
+                    zones_by_vehicle.setdefault(z.get("vehicle_index"), []).append(z)
+                if len(zones_by_vehicle) > 1:
+                    yolo_side = None
 
-                sided = [(z, _FRONT_REAR_HINT.get((z.get("part") or "").lower())) for z in damage_zones]
-                if yolo_side:
-                    dropped = [z for z, s in sided if s and s != yolo_side]
-                    kept = [z for z, s in sided if not (s and s != yolo_side)]
-                    source_note = f"YOLO-detected {yolo_side}-side damage ({[d['class'] for d in detections_with_recommendations if d.get('class') in _YOLO_CLASS_SIDE]})"
-                else:
-                    front_count = sum(1 for _, s in sided if s == "front")
-                    rear_count = sum(1 for _, s in sided if s == "rear")
-                    if front_count and rear_count:
-                        if front_count == rear_count:
-                            dropped = [z for z, s in sided if s in ("front", "rear")]
-                            kept = [z for z, s in sided if not s]
-                        else:
-                            majority = "front" if front_count > rear_count else "rear"
-                            dropped = [z for z, s in sided if s and s != majority]
-                            kept = [z for z, s in sided if not (s and s != majority)]
-                        source_note = "majority vote among this photo's own scan zones"
+                all_kept, all_dropped, source_note = [], [], ""
+                for vehicle_zones in zones_by_vehicle.values():
+                    sided = [(z, _FRONT_REAR_HINT.get((z.get("part") or "").lower())) for z in vehicle_zones]
+                    if yolo_side:
+                        dropped = [z for z, s in sided if s and s != yolo_side]
+                        kept = [z for z, s in sided if not (s and s != yolo_side)]
+                        source_note = f"YOLO-detected {yolo_side}-side damage ({[d['class'] for d in detections_with_recommendations if d.get('class') in _YOLO_CLASS_SIDE]})"
                     else:
-                        dropped, kept = [], damage_zones
-                        source_note = ""
-                if dropped:
+                        front_count = sum(1 for _, s in sided if s == "front")
+                        rear_count = sum(1 for _, s in sided if s == "rear")
+                        if front_count and rear_count:
+                            if front_count == rear_count:
+                                dropped = [z for z, s in sided if s in ("front", "rear")]
+                                kept = [z for z, s in sided if not s]
+                            else:
+                                majority = "front" if front_count > rear_count else "rear"
+                                dropped = [z for z, s in sided if s and s != majority]
+                                kept = [z for z, s in sided if not (s and s != majority)]
+                            source_note = "majority vote among this vehicle's own scan zones"
+                        else:
+                            dropped, kept = [], vehicle_zones
+                    all_kept.extend(kept)
+                    all_dropped.extend(dropped)
+                if all_dropped:
                     logger.warning(
-                        f"Front/rear contradiction in whole-photo scan for {filename}: "
-                        f"dropping {[z.get('part') for z in dropped]}, keeping {[z.get('part') for z in kept]} "
+                        f"Front/rear contradiction in vehicle scan for {filename}: "
+                        f"dropping {[z.get('part') for z in all_dropped]}, keeping {[z.get('part') for z in all_kept]} "
                         f"({source_note})"
                     )
-                    damage_zones = kept
+                    damage_zones = all_kept
 
             # ── Reconcile against the earlier fraud-check pass ────────────────
-            # _analyze_with_llm (above) and scan_all_damage_zones are two
+            # _analyze_with_llm (above) and the per-vehicle scan are two
             # independent vision-LLM calls on the SAME photo that don't talk
             # to each other -- one can conclude "no damage visible" while the
             # other finds specific, grid-localized damage on the same image
@@ -574,6 +608,29 @@ class PhotoAnalysisService:
                     # reaches the assessor UI and is what's fixed here; the
                     # aggregate score may still run slightly high on claims
                     # where this reconciliation fires. Flagged as a follow-up.
+
+            # A note that says the damage IS consistent with the account is not an inconsistency: the vision
+            # model sometimes files its "all fine" verdict under the inconsistency type, which then shows up as
+            # a flag on a perfectly clean photo. Drop those affirmations (a real contradiction never contains them).
+            _AFFIRMING = ("consistent with the narrative", "consistent with the claim", "consistent with the account",
+                          "no significant inconsistenc", "no inconsistenc", "aligns with the narrative", "matches the narrative",
+                          "supports the narrative", "supports the claim")
+            _NEGATING = ("not consistent", "inconsistent", "does not", "doesn't", "contradict", "despite", "however")
+            _CONTRADICTION_WORDS = ("not ", "no ", "n't", "inconsisten", "contradict", "despite", "mismatch", "differ",
+                                    "undamaged", "intact", "however", "unrelated", "discrepan", "absent", "missing", "unclear")
+            anomalies[:] = [
+                a for a in anomalies
+                if not (
+                    a.get("type") == "ai_detected_damage_inconsistency"
+                    and (a.get("severity") or "").lower() == "low"
+                    and (
+                        (any(p in (a.get("description") or "").lower() for p in _AFFIRMING)
+                         and not any(n in (a.get("description") or "").lower() for n in _NEGATING))
+                        # ...or a low-severity note that states no contradiction at all (just describes what is visible)
+                        or not any(n in (a.get("description") or "").lower() for n in _CONTRADICTION_WORDS)
+                    )
+                )
+            ]
 
             # A photo that isn't a damage close-up is usually the member
             # showing WHERE they were (a parking-lot/street shot submitted
@@ -659,6 +716,9 @@ class PhotoAnalysisService:
                 detected_classes=detected_classes,
                 detections=detections_with_recommendations,
                 damage_zones=damage_zones,
+                unverified_damage_zones=vehicle_analysis["unverified_damage_zones"],
+                vehicles=vehicle_analysis["vehicles"],
+                collision_summary=vehicle_analysis["collision_summary"],
                 location_context=location_context,
             )
  
@@ -1332,7 +1392,7 @@ class NarrativeAnalysisService:
             }},
             "damage_physics": {{
                 "crush_depth_mm": "number or null — infer ONLY from explicit damage descriptions using these benchmarks: scratch/scuff=5, small_dent=20, dent=35, minor_damage=50, moderate_damage=80, significant_damage=120, severe_damage=160, significant_crumpling=200, cannot_open_boot_or_door=220, structural_damage=280, write_off_or_total_loss=380, airbags_deployed_alone=180 — null if damage is not described at all",
-                "approach_angle_deg": "0=direct rear-end claimant stationary, 45=angled rear, 90=perpendicular T-bone, 135=angled head-on, 180=direct head-on — null if unclear",
+                "approach_angle_deg": "the angle BETWEEN THE TWO VEHICLES' DIRECTIONS OF TRAVEL, not which end made contact or who was moving — 0=rear-end: both vehicles traveling the SAME direction (covers either a stationary claimant hit from behind, OR the claimant's own vehicle striking the rear of a vehicle ahead of it in traffic — identical geometry either way, just different fault), 45=angled rear, 90=perpendicular T-bone, 135=angled head-on, 180=direct head-on: vehicles approaching from OPPOSITE directions — null if unclear. A narrative where the claimant 'rear-ended', 'hit the back of', or 'couldn't stop in time and struck' a vehicle ahead of them is 0, NOT 180, even though the claimant's front bumper made contact.",
                 "primary_impact_zone": "front/rear/side-left/side-right/roof/multiple/unknown",
                 "airbag_deployed": "true if narrative explicitly states airbags deployed, false if explicitly states they did NOT deploy, null if not mentioned"
             }}
@@ -1367,9 +1427,25 @@ class NarrativeAnalysisService:
             # Fraud-pattern credibility/inconsistency analysis -- the same
             # "hard reasoning" category the gateway guide calls out for
             # reasoning_effort="high", not a simple extraction task.
+            #
+            # num_predict=6144: this schema is unusually large (incident
+            # reconstruction, vehicles, damage_physics, inconsistency_
+            # analysis, party_consistency all in one call) -- the default
+            # "high effort" budget of 3072 tokens was confirmed live to run
+            # out entirely on reasoning for a detailed narrative, returning
+            # a response truncated after the first field or two (e.g. only
+            # "impact_type" present, vehicles/damage_physics missing
+            # entirely) rather than malformed JSON -- a silent data-loss
+            # failure mode, not a retry-triggering error, since the
+            # response was syntactically valid JSON, just incomplete.
+            # "medium", not "high": on a real claim narrative "high" spent
+            # all 8,192 tokens reasoning and returned nothing on every
+            # attempt (about 3 minutes lost, then a thin fallback analysis
+            # that also lost the other vehicle's speed for physics). Medium
+            # completed in ~16 s with the same extracted facts.
             parsed = await asyncio.to_thread(
-                generate_json, prompt, model=TEXT_REASONING_MODEL, retries=1, timeout=120,
-                reasoning_effort="high",
+                generate_json, prompt, model=TEXT_REASONING_MODEL, retries=1, timeout=150,
+                reasoning_effort="medium", num_predict=8192,
             )
             parsed["party"] = party
             return parsed
@@ -2118,6 +2194,7 @@ class ClaimOrchestrator:
                     photo_data, filename, claim_id,
                     party="member",
                     narrative_context=member_narrative,
+                    claim_type=claim_type,
                 )
                 all_photos.append(result)
                 if result.cv_severity:
@@ -2132,6 +2209,7 @@ class ClaimOrchestrator:
                         photo_data, filename, claim_id,
                         party="assessor",
                         narrative_context=assessor_report or "",
+                        claim_type=claim_type,
                     )
                     all_photos.append(result)
                     if result.cv_severity:
@@ -2244,6 +2322,7 @@ class ClaimOrchestrator:
                         photo_data, filename, claim_id,
                         party="repair_shop",
                         narrative_context=repair_estimate or "",
+                        claim_type=claim_type,
                     )
                     all_photos.append(result)
                     await asyncio.sleep(2)
@@ -2341,21 +2420,51 @@ class ClaimOrchestrator:
             )
 
             # ── Physics reconstruction ────────────────────────────────────────────
-            # Passes narrative_analysis so bridge uses Gemini-extracted entities
-            # instead of keyword inference for speed, crush depth, and angle.
-            physics_summary = await self._run_physics_reconstruction(
-                claim_id=claim_id,
-                member_narrative=member_narrative,
-                location=location,
-                estimated_cost=estimated_cost,
-                assessor_report=assessor_report,
-                narrative_analysis=member_narrative_analysis,
-                assessor_crush_depth_mm=assessor_crush_depth_mm,
-                assessor_approach_angle_deg=assessor_approach_angle_deg,
-                assessor_id=assessor_id,
-                member_cv_severity=member_cv_severity,
-                assessor_cv_severity=assessor_cv_severity,
-            )
+            # This pipeline (vehicle_registry, pipeline_bridge, physics_engine,
+            # multi_vehicle_simulation) is Motor-vehicle-specific math -- it
+            # matches the narrative to a car/motorcycle registry entry, infers
+            # a road speed in km/h from narrative keywords, and renders a
+            # car-crash kinematic simulation. Running it on a Marine Hull or
+            # Goods-in-Transit "collision" claim isn't a no-op: confirmed live
+            # that a vessel-vs-dhow collision narrative got matched to a
+            # "toyota_premio" vehicle profile and rendered a car-crash video,
+            # because the narrative's own classifier only asks "is this a
+            # collision claim", not "is this a MOTOR collision claim". Marine
+            # and Domestic physics/plausibility checks (hull grounding, cargo
+            # temperature excursion, GIT overturning) are a real, separate,
+            # not-yet-built capability -- gating this out for now means those
+            # claims correctly get no physics opinion rather than a wrong one.
+            if claim_type == "motor":
+                # Passes narrative_analysis so bridge uses Gemini-extracted
+                # entities instead of keyword inference for speed, crush
+                # depth, and angle.
+                physics_summary = await self._run_physics_reconstruction(
+                    claim_id=claim_id,
+                    member_narrative=member_narrative,
+                    location=location,
+                    estimated_cost=estimated_cost,
+                    assessor_report=assessor_report,
+                    narrative_analysis=member_narrative_analysis,
+                    assessor_crush_depth_mm=assessor_crush_depth_mm,
+                    assessor_approach_angle_deg=assessor_approach_angle_deg,
+                    assessor_id=assessor_id,
+                    member_cv_severity=member_cv_severity,
+                    assessor_cv_severity=assessor_cv_severity,
+                )
+            elif claim_type in ("marine_hull", "marine_cargo", "goods_in_transit"):
+                physics_summary = await self._run_plausibility_reconstruction(
+                    claim_id=claim_id, claim_type=claim_type,
+                    policy_id=policy_id, incident_details=incident_details or {},
+                    narrative=member_narrative or "",
+                    photo=member_photos[0][0] if member_photos else None,
+                )
+            else:
+                physics_summary = {
+                    "status": "skipped",
+                    "reason": f"Physics reconstruction is Motor-specific and not yet built for {claim_type} claims.",
+                    "claim_category": claim_type,
+                    "physics_applicable": False,
+                }
 
             # ── AI-ROL: Physics & Mathematical Consistency recommendation ──────────
             if physics_summary.get("status") == "complete":
@@ -2598,7 +2707,15 @@ class ClaimOrchestrator:
                 f"Final decision for {claim_id}: {decision} | "
                 f"Risk: {risk_result.overall_score}/100 ({risk_result.risk_level.value}) | "
                 f"Physics: {physics_score_val}/100 {physics_verdict_val} | "
-                f"McHenry ran: {physics_summary.get('data_sources', {}).get('mchenry_ran', 'unknown')}"
+                # .get(key, {}) only falls back to {} when the KEY is
+                # missing, not when it's present with value None -- and
+                # non-Motor claim types (marine/GIT) do send
+                # "data_sources": None or a dict without "mchenry_ran".
+                # `or {}` covers the None case that crashed this line for
+                # every Marine Cargo/GIT claim ('NoneType' has no attribute
+                # 'get'), which silently discarded the entire analysis
+                # result in favor of the generic error fallback.
+                f"McHenry ran: {(physics_summary.get('data_sources') or {}).get('mchenry_ran', 'unknown')}"
             )
 
             processing_time = int((datetime.now() - start_time).total_seconds() * 1000)
@@ -2647,10 +2764,36 @@ class ClaimOrchestrator:
                 },
             )
 
+            # Preserve the earliest-submitted structured intake data (marine's
+            # vessel speed/loss type/heading, etc.) across every later re-run
+            # of this analysis (late photos, a member's field correction, an
+            # assessor's addition) -- previously this raw incident_details
+            # input was used once to run physics reconstruction and then
+            # discarded entirely, so nothing downstream (a reprocess, a
+            # member wanting to review or correct their own answers) could
+            # ever read back what was actually submitted.
+            incident_details_original = dict(incident_details or {})
+            try:
+                existing_claim_row = db_manager.get_claim(claim_id)
+                existing_raw = existing_claim_row.get("analysis_result") if existing_claim_row else None
+                if isinstance(existing_raw, str) and existing_raw:
+                    existing_analysis_result = json.loads(existing_raw)
+                    if existing_analysis_result.get("incident_details_original"):
+                        incident_details_original = existing_analysis_result["incident_details_original"]
+            except Exception as e:
+                logger.warning(f"Could not recover incident_details_original for {claim_id}: {e}")
+
             analysis_result = {
                 "claim_id":           claim_id,
                 "analysis_timestamp": datetime.now().isoformat(),
                 "ai_advisory":        ai_advisory,
+                # The live/current structured intake values -- editable
+                # later (see database.py's update_claim_member_fields).
+                "incident_details":          incident_details or {},
+                # Immutable snapshot of the first-ever submitted values, for
+                # a reviewer to compare against whatever gets corrected
+                # later. Never overwritten once set (see recovery above).
+                "incident_details_original": incident_details_original,
 
                 "final_assessment": {
                     "decision":         decision,
@@ -3153,7 +3296,7 @@ physics_applicable is FALSE for:
             _PART_TO_ZONE = {
                 "front bumper": "front_bumper", "bonnet/hood": "front_bumper", "front grille": "front_bumper",
                 "windscreen": "front_bumper", "left headlamp": "front_bumper", "right headlamp": "front_bumper",
-                "rear bumper": "rear_bumper", "boot/trunk": "rear_bumper", "rear windscreen": "rear_bumper",
+                "rear bumper": "rear_bumper", "boot/trunk": "rear_bumper", "rear door/tailgate": "rear_bumper", "rear windscreen": "rear_bumper",
                 "left taillamp": "rear_bumper", "right taillamp": "rear_bumper",
                 "front left door": "driver_door", "front left fender": "driver_door", "left pillar": "driver_door",
                 "left running board": "driver_door", "left front wing mirror": "driver_door", "left window": "driver_door",
@@ -3171,16 +3314,34 @@ physics_applicable is FALSE for:
             # anything on a door/fender/pillar/wheel is a side impact (90°) --
             # matches the same coarse angle buckets infer_approach_angle()
             # already uses for narrative keywords, just sourced from the photo.
-            photo_impact_angle = (
-                180.0 if photo_impact_zone == "front_bumper" else
-                0.0 if photo_impact_zone == "rear_bumper" else
-                90.0 if photo_impact_zone else None
-            )
+            #
+            # front_bumper is the one zone this can't resolve on its own: V1's
+            # OWN front being damaged is physically consistent with BOTH a
+            # head-on crash (180°, an oncoming vehicle hit V1's front) AND V1
+            # rear-ending the vehicle ahead of it (0°, V1's front struck V2's
+            # rear while both traveled the same direction) -- the photo has no
+            # way to tell those apart, since V1's own damage looks identical
+            # either way. Rear_bumper and the side zones don't have this
+            # ambiguity (your own rear/side being hit only has one physical
+            # explanation), so those stay fully photo-authoritative. For
+            # front_bumper specifically, defer to a narrative that already
+            # confidently resolved the angle (e.g. "I rear-ended the matatu
+            # in front of me" -- narrative_angle 0) rather than overriding it
+            # with a guess the photo evidence doesn't actually distinguish.
+            if photo_impact_zone == "front_bumper" and narrative_angle is not None:
+                photo_impact_angle = narrative_angle
+            else:
+                photo_impact_angle = (
+                    180.0 if photo_impact_zone == "front_bumper" else
+                    0.0 if photo_impact_zone == "rear_bumper" else
+                    90.0 if photo_impact_zone else None
+                )
             if photo_impact_zone:
                 logger.info(
                     f"Impact zone for {claim_id}: CV-detected '{best_photo_zone.get('part')}' "
                     f"on '{best_photo_filename}' (confidence {best_photo_zone.get('confidence')}) "
-                    f"-> {photo_impact_zone}, angle {photo_impact_angle}° -- overriding narrative-inferred zone/angle"
+                    f"-> {photo_impact_zone}, angle {photo_impact_angle}° "
+                    f"{'(narrative-resolved: front-bumper damage alone cannot distinguish head-on from rear-ending the vehicle ahead)' if photo_impact_zone == 'front_bumper' and narrative_angle is not None else '-- overriding narrative-inferred zone/angle'}"
                 )
 
             # Declared here (before first use below) rather than at its
@@ -3407,7 +3568,13 @@ physics_applicable is FALSE for:
                 v2_body_type=vehicles.get("v2_body_type") or "",
                 v2_stated_speed_kmh=v2_speed,
                 crush_depth_mm=float(gemini_crush or 0),
-                approach_angle_deg=float(gemini_angle) if gemini_angle is not None else 0.0,
+                # None, not 0.0, when unresolved -- process_manual_payload
+                # distinguishes "genuinely 0°" (a real rear-end) from "not
+                # determined" by is-not-None, and coercing an unresolved
+                # angle to 0.0 here would make every undetermined claim look
+                # like a confidently-resolved rear-end instead of falling
+                # through to that function's own narrative-keyword fallback.
+                approach_angle_deg=float(gemini_angle) if gemini_angle is not None else None,
                 impact_zone_v1=photo_impact_zone or "",
             )
 
@@ -3612,6 +3779,33 @@ physics_applicable is FALSE for:
                         },
                     ],
                 }
+
+                # A vehicle running into the back of another turns about the corner it catches, and
+                # where the two end up depends on that contact geometry. For same-direction hits, read
+                # the contact corners and the vehicles' relative orientation off the scene photo and let
+                # the rigid-body model (impact_dynamics.py) produce the post-impact motion.
+                try:
+                    _angle = physics_input.approach_angle_deg
+                    if (_angle is not None and _angle <= 45.0 and physics_input.v2_body_type != "fixed_object"
+                            and v1_sim_speed > v2_sim_speed):
+                        import pose_evidence
+                        _rows = (db_manager.get_photos_by_claim_and_party(claim_id, "member")
+                                 + db_manager.get_photos_by_claim_and_party(claim_id, "assessor"))
+                        _imgs = [r["file_data"] for r in _rows[:4] if r.get("file_data")]
+                        _pose = await asyncio.to_thread(pose_evidence.estimate_scene_pose, _imgs, [member_narrative or ""]) if _imgs else {}
+                        _evidence = [x for x in (_pose.get("contact_basis"),
+                                                 f"relative orientation: {_pose['relative_yaw_basis']}" if _pose.get("relative_yaw_basis") else None) if x]
+                        sim_payload["dynamics"] = {
+                            "striker": {"length": profile_v1.length_mm / 1000, "width": profile_v1.width_mm / 1000},
+                            "struck": {"length": profile_v2.length_mm / 1000, "width": profile_v2.width_mm / 1000},
+                            "striker_corner": _pose.get("striker_corner"),
+                            "struck_corner": _pose.get("struck_corner"),
+                            "target_relative_yaw_deg": _pose.get("relative_yaw_deg"),
+                            "speed_cap_kmh": max(float(physics_input.v1_stated_speed_kmh or 0), float(v1_sim_speed or 0)),
+                            "evidence": _evidence,
+                        }
+                except Exception as _e:
+                    logger.warning(f"Impact pose evidence unavailable for {claim_id}: {_e}")
 
                 sim_engine = ConfigurableMultiVehicleEngine(registry_json)
                 timeline_output = sim_engine.generate_simulation_timeline(sim_payload)
@@ -3870,7 +4064,196 @@ physics_applicable is FALSE for:
         except Exception as e:
             logger.warning(f"Physics reconstruction skipped for {claim_id}: {str(e)}")
             return {"status": "skipped", "reason": str(e)}
-    
+
+    async def _run_plausibility_reconstruction(
+        self, claim_id: str, claim_type: str, policy_id: Optional[str], incident_details: Dict[str, Any],
+        narrative: str = "", photo: Optional[bytes] = None,
+    ) -> dict:
+        """
+        Marine Hull / Marine Cargo / Goods-in-Transit reconstruction --
+        genuinely domain-specific physics (see marine_physics_engine.py,
+        cargo_thermal_reconstruction.py, git_rollover_engine.py module
+        docstrings for why this is NOT a relabeled copy of
+        _run_physics_reconstruction's car-crash model). Persists to the same
+        `claims` table columns Motor's own Step 9 writes to, so
+        _get_physics_data and the AI-advisory pipeline pick this up with no
+        changes on their end.
+        """
+        try:
+            import marine_physics_engine
+            import cargo_thermal_reconstruction
+            import git_rollover_engine
+
+            vessel_use, commodity = None, None
+            temperature_chart = None
+            scenario = None
+            if policy_id:
+                with db_manager.get_connection() as conn:
+                    cursor = conn.cursor()
+                    if claim_type == "marine_hull":
+                        cursor.execute("SELECT vessel_use FROM marine_hull_policy_details WHERE policy_id = ?", (policy_id,))
+                        row = cursor.fetchone()
+                        vessel_use = row["vessel_use"] if row else None
+                    else:
+                        cursor.execute("SELECT cargo_description FROM marine_policy_details WHERE policy_id = ?", (policy_id,))
+                        row = cursor.fetchone()
+                        if row:
+                            commodity = row["cargo_description"]
+                        else:
+                            cursor.execute("SELECT commodity FROM goods_in_transit_policy_details WHERE policy_id = ?", (policy_id,))
+                            row = cursor.fetchone()
+                            commodity = row["commodity"] if row else None
+
+            tracking_records = db_manager.get_tracking_data_by_claim(claim_id) or []
+            loss_type = incident_details.get("loss_type")
+
+            video_path = None
+            if claim_type == "marine_hull":
+                points = next((r["parsed_summary"].get("points", []) for r in tracking_records
+                               if r.get("data_type") == "ais_gps" and r.get("parsed_summary")), [])
+                result = marine_physics_engine.reconstruct_hull(claim_id, loss_type, vessel_use, incident_details, points)
+
+                # The hull reconstruction is animated in the browser
+                # (MarineReconstructionViewer) and also rendered to an MP4 from
+                # the same scene script, so it can be played and downloaded.
+                import marine_scenario
+                scene = getattr(result, "marine_scene", None) or {}
+                scenario = await marine_scenario.build_marine_scenario(
+                    scene.get("kind", "none"), narrative, incident_details,
+                    float(scene.get("speed_kn") or 0), getattr(result, "marine_vessel_profile", None) or {}, photo,
+                )
+                if scenario and scene:
+                    import marine_video
+                    video_path = await asyncio.to_thread(
+                        marine_video.render_marine_hull_video,
+                        claim_id,
+                        {
+                            "scene": scene, "scenario": scenario,
+                            "vessel_profile": getattr(result, "marine_vessel_profile", None),
+                            "verdict_reason": result.verdict_reason,
+                            "key_figures": getattr(result, "marine_key_figures", None),
+                        },
+                        os.path.abspath("./claim_videos"),
+                    )
+
+            elif claim_type == "marine_cargo":
+                points = next((r["parsed_summary"].get("points", []) for r in tracking_records
+                               if r.get("data_type") == "temperature_log" and r.get("parsed_summary")), [])
+                result = cargo_thermal_reconstruction.reconstruct_cargo_temperature(claim_id, commodity, loss_type, points)
+                # No motion to animate -- a temperature-vs-time chart is a
+                # genuinely more useful visual than a fabricated animation
+                # for a claim where nothing physically moves. Real readings
+                # + the safe-range band the verdict above was computed from,
+                # not a re-derived or invented shape.
+                temperature_chart = cargo_thermal_reconstruction.build_temperature_chart_data(commodity, points)
+
+            else:  # goods_in_transit
+                points = next((r["parsed_summary"].get("points", []) for r in tracking_records
+                               if r.get("data_type") == "telematics" and r.get("parsed_summary")), [])
+                result = git_rollover_engine.reconstruct_git_overturning(claim_id, incident_details, points)
+
+                if (incident_details.get("loss_type") or "").strip().lower() == "collision or overturning":
+                    try:
+                        from reconstruction_video_renderer import render_git_rollover_video
+                        import vehicle_registry
+                        truck_profile, _ = vehicle_registry.get_vehicle_profile("Unknown", "Truck", body_type="heavy_commercial")
+                        trackwidth_m = truck_profile.width_mm / 1000
+                        ssf = trackwidth_m / (2 * truck_profile.center_of_gravity_z) if truck_profile.center_of_gravity_z > 0 else 0.0
+                        video_path = await asyncio.to_thread(
+                            render_git_rollover_video,
+                            claim_id=claim_id,
+                            vehicle_speed_kmh=float(incident_details.get("vehicle_speed_kmh") or 0),
+                            ssf=ssf,
+                            physics_verdict=result.physics_verdict, physics_fraud_score=result.physics_fraud_score,
+                        )
+                    except ImportError as e:
+                        logger.warning(f"GIT rollover video rendering unavailable for {claim_id} -- matplotlib/ffmpeg missing: {e}")
+                    except Exception as e:
+                        logger.warning(f"GIT rollover video render failed for {claim_id}: {e}")
+
+            stored_result = result.to_dict()
+            if temperature_chart is not None:
+                stored_result["temperature_chart"] = temperature_chart
+
+            with db_manager.get_connection() as conn:
+                conn.execute(
+                    '''UPDATE claims SET
+                        physics_fraud_score = ?, physics_verdict = ?, physics_result = ?,
+                        reconstruction_pathway = ?, simulation_video_path = ?
+                       WHERE claim_id = ?''',
+                    (result.physics_fraud_score, result.physics_verdict, json.dumps(stored_result),
+                     result.pathway, video_path, claim_id),
+                )
+                conn.commit()
+
+            logger.info(f"Plausibility reconstruction complete | {claim_id} | {result.pathway} | "
+                        f"Score: {result.physics_fraud_score}/100 | Verdict: {result.physics_verdict} | "
+                        f"Video: {video_path}")
+
+            # Only Hull has a meaningful V1/V2 speed comparison (Cargo has no
+            # speed at all; GIT's speed doesn't get an independent
+            # measurement the way AIS gives Hull) -- sending zeroed-out
+            # speed_v1_kmh for those claim types previously made the
+            # frontend's Speed Analysis / McHenry-formula card render for
+            # claims it has nothing to do with. Omitted entirely rather
+            # than sent as 0/0.
+            comparison = {}
+            if claim_type == "marine_hull":
+                comparison["speed_v1_kmh"] = {
+                    "claimed": result.stated_speed_v1_kmh, "reconstructed": result.computed_speed_v1_kmh,
+                    "delta": round(abs(result.stated_speed_v1_kmh - result.computed_speed_v1_kmh), 1),
+                }
+                if result.stated_speed_v2_kmh or result.computed_speed_v2_kmh:
+                    comparison["speed_v2_kmh"] = {"claimed": result.stated_speed_v2_kmh, "reconstructed": result.computed_speed_v2_kmh}
+
+            # A figure is only sent as a number when the reconstruction
+            # itself marks it as genuinely computed (see
+            # marine_reconstruction_applicability, set by
+            # marine_physics_engine.py) -- not just because claim_type
+            # happens to be marine_hull. Grounding and a single-vessel
+            # collision both leave delta_v/impact_force at PhysicsResult's
+            # bare dataclass default (0.0), which previously rendered as a
+            # confidently-computed "no change" rather than "never computed".
+            applicability = getattr(result, "marine_reconstruction_applicability", None)
+            delta_v_available = bool(applicability and applicability.get("delta_v", {}).get("available"))
+            energy_available = bool(applicability and (
+                applicability.get("delta_v", {}).get("available") or applicability.get("contact_energy", {}).get("available")
+            ))
+
+            return {
+                "status": "complete",
+                "claim_category": claim_type,
+                "pathway": result.pathway,
+                "vehicle_1_key": result.vehicle_1_key,
+                "vehicle_2_key": result.vehicle_2_key,
+                "physics_fraud_score": result.physics_fraud_score,
+                "physics_verdict": result.physics_verdict,
+                "confidence": result.confidence,
+                "verdict_reason": result.verdict_reason,
+                "physics_explanation": result.physics_explanation,
+                "simulation_method": result.simulation_method,
+                "inconsistencies": result.inconsistencies,
+                "delta_v_kmh": result.delta_v_kmh if delta_v_available else None,
+                "kinetic_energy_j": result.kinetic_energy_j if energy_available else None,
+                "crush_energy_j": result.crush_energy_j if energy_available else None,
+                "simulation_video_path": video_path,
+                "temperature_chart": temperature_chart,
+                "data_sources": getattr(result, "marine_data_sources", None),
+                "mass_breakdown": getattr(result, "marine_mass_breakdown", None),
+                "ais_correlation": getattr(result, "marine_ais_correlation", None),
+                "reconstruction_applicability": applicability,
+                "checks": getattr(result, "marine_checks", None),
+                "key_figures": getattr(result, "marine_key_figures", None),
+                "vessel_profile": getattr(result, "marine_vessel_profile", None),
+                "scene": getattr(result, "marine_scene", None),
+                "scenario": scenario,
+                "comparison": comparison,
+            }
+        except Exception as e:
+            logger.warning(f"Plausibility reconstruction skipped for {claim_id}: {str(e)}")
+            logger.debug(traceback.format_exc())
+            return {"status": "skipped", "reason": str(e)}
+
     async def _verify_cross_party_consistency(
         self,
         member_analysis: NarrativeAnalysisSchema,

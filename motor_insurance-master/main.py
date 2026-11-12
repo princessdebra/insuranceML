@@ -3,12 +3,13 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+import json
 import logging
 import os
 from datetime import datetime
 from typing import List, Dict, Optional
 
-from routes import claims_router, analysis_router, system_router
+from routes import claims_router, analysis_router, system_router, _resolve_claim_type
 from reconstruction_routes import reconstruction_router
 
 from schemas import ErrorResponseSchema
@@ -54,6 +55,15 @@ app.include_router(claims_router)
 app.include_router(analysis_router)
 app.include_router(system_router)
 app.include_router(reconstruction_router)
+
+from repair_shop_hub import hub_router, init_hub
+app.include_router(hub_router)
+init_hub()
+
+from reserving_routes import reserving_router
+from reserving_db import init_reserving
+app.include_router(reserving_router)
+init_reserving()
 
 @app.post("/check-coverage")
 async def check_coverage_before_claim(
@@ -119,7 +129,20 @@ async def check_coverage_before_claim(
         # Generate check ID
         import uuid
         check_id = f"COV-{uuid.uuid4().hex[:12].upper()}"
-        
+
+        # Derived from the same `covered` boolean the client-facing response
+        # below is built from -- NOT the LLM's own free-text
+        # `coverage_decision` field, which can come back as something like
+        # "COVERED_WITH_CONDITIONS" rather than the exact literal "COVERED"
+        # /create-claim's own re-check requires. That mismatch previously
+        # meant a member could be told "you're covered" here while the DB
+        # silently recorded a decision that made /create-claim reject the
+        # very next request with "Member is NOT covered" -- confirmed live
+        # while testing the Domestic intake flow (motor claims hit the same
+        # bug, just less often, since agents.py usually returns the exact
+        # "COVERED" string for the common cases exercised so far).
+        stored_coverage_decision = "COVERED" if result.get('covered') else "NOT_COVERED"
+
         # Store coverage check
         with db_manager.get_connection() as conn:
             db_manager.store_coverage_check_result(
@@ -128,10 +151,10 @@ async def check_coverage_before_claim(
                 member_id=member_id,
                 policy_id=result.get('policy_id', ''),
                 claim_type=claim_type,
-                coverage_decision=result.get('coverage_decision', 'UNKNOWN'),
+                coverage_decision=stored_coverage_decision,
                 coverage_details=result
             )
-        
+
         if result.get('covered'):
             return {
                 "success": True,
@@ -655,6 +678,26 @@ async def get_claim_details_for_member(claim_id: str, member_id: str):
 
         documents = db_manager.get_documents_by_claim(claim_id, party='member')
 
+        # Marine/GIT's structured intake (vessel speed, loss type, heading,
+        # etc.) lives inside analysis_result.incident_details, not a flat
+        # column -- surfaced here as its own keys so the frontend doesn't
+        # need to parse the raw analysis_result JSON string itself.
+        # incident_details_original is the immutable first-submitted
+        # snapshot, for showing the member what was originally read/entered
+        # alongside whatever they're about to correct.
+        incident_details: Dict = {}
+        incident_details_original: Dict = {}
+        claim_category = _resolve_claim_type(claim_data.get("policy_id"))
+        try:
+            raw_analysis = claim_data.get("analysis_result")
+            if isinstance(raw_analysis, str) and raw_analysis:
+                parsed_analysis = json.loads(raw_analysis)
+                incident_details = parsed_analysis.get("incident_details") or {}
+                incident_details_original = parsed_analysis.get("incident_details_original") or {}
+                claim_category = (parsed_analysis.get("physics_reconstruction") or {}).get("claim_category") or claim_category
+        except (json.JSONDecodeError, TypeError):
+            pass
+
         return {
             "success": True,
             "claim_id": claim_id,
@@ -662,6 +705,9 @@ async def get_claim_details_for_member(claim_id: str, member_id: str):
             "member_info": member_info,
             "photos": photos,
             "documents": documents,
+            "claim_category": claim_category,
+            "incident_details": incident_details,
+            "incident_details_original": incident_details_original,
         }
 
     except HTTPException:
@@ -794,6 +840,16 @@ async def get_claim_workflow_status(claim_id: str):
         logger.error(f"Error: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
+# (what the assessor inspects, who provides the estimate) per claim type
+_INSPECTION_STEP = {
+    "motor": ("inspect the vehicle", "Repair shop will provide an estimate"),
+    "marine_hull": ("survey the vessel", "Repair yard will provide an estimate"),
+    "marine_cargo": ("survey the damaged cargo", "The loss will be valued from the cargo documents and survey"),
+    "goods_in_transit": ("inspect the goods and conveyance", "The loss will be valued from the consignment documents and inspection"),
+    "domestic": ("inspect the premises", "A contractor or supplier will provide a repair or replacement quote"),
+}
+
+
 @app.post("/create-claim")
 async def create_claim_after_coverage(
     coverage_check_id: str = Form(..., description="ID from coverage check"),
@@ -902,12 +958,28 @@ async def create_claim_after_coverage(
                 conn=conn,
                 claim_id=claim_id,
                 incident_location=incident_location,
-                claim_type=claim_type
+                claim_type=claim_type,
+                randomize=bool(filed_by_analyst_id),
             )
             
             conn.commit()
 
         logger.info(f"Claim created: {claim_id}")
+
+        # Reserving (motor only for now): record the claim's segment and seed suggested initial reserves for an
+        # adjuster to confirm. Best-effort -- never blocks claim creation.
+        try:
+            import reserving_db, reserving_lines
+            with reserving_db.connect() as _rconn:
+                _prow = _rconn.execute("SELECT policy_type FROM policies WHERE policy_id = ?", (policy_id,)).fetchone()
+                _lob = (_prow["policy_type"] if _prow and _prow["policy_type"] else claim_type) or "motor"
+                _rconn.execute("UPDATE claims SET line_of_business = ? WHERE claim_id = ?", (_lob, claim_id))
+                _rconn.commit()
+                _strategy = reserving_lines.get_strategy(_lob)
+                if _strategy:
+                    _strategy.register_claim(_rconn, claim_id)
+        except Exception as _e:
+            logger.warning(f"Reserving registration skipped for {claim_id}: {_e}")
 
         # Best-effort -- confirms to the member (self-filed or analyst-filed
         # alike) that their claim exists and is on an assessor's dashboard.
@@ -935,8 +1007,8 @@ async def create_claim_after_coverage(
             
             "next_steps": [
                 "1. Member will submit photos and detailed narrative",
-                f"2. Assessor {assignment.get('assessor_name', 'TBD')} will inspect vehicle",
-                "3. Repair shop will provide estimate",
+                f"2. Assessor {assignment.get('assessor_name', 'TBD')} will {_INSPECTION_STEP.get(claim_type, _INSPECTION_STEP['motor'])[0]}",
+                f"3. {_INSPECTION_STEP.get(claim_type, _INSPECTION_STEP['motor'])[1]}",
                 "4. System will make final decision"
             ]
         }

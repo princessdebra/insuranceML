@@ -46,6 +46,26 @@ KENYA_CONTEXT_PROMPT = (
 )
 
 
+# Swahili needs a multilingual Whisper (the .en models are English-only). Loaded
+# lazily, only the first time someone dictates in Swahili.
+WHISPER_MULTILINGUAL_SIZE = os.environ.get("WHISPER_MULTILINGUAL_SIZE", "small")
+_multilingual_model = None
+
+SWAHILI_CONTEXT_PROMPT = (
+    "Mazungumzo kuhusu ukaguzi wa gari baada ya ajali. Maneno: karakana, gari, ukaguzi, tarehe, saa mbili, "
+    "saa nne, asubuhi, mchana, Nairobi, Mombasa, Thika Road, Mombasa Road, Ngong Road, bima, dai."
+)
+
+
+def _get_multilingual_model():
+    global _multilingual_model
+    if _multilingual_model is None:
+        from faster_whisper import WhisperModel
+        logger.info(f"Loading multilingual Whisper '{WHISPER_MULTILINGUAL_SIZE}' (CPU, int8) -- first Swahili call only...")
+        _multilingual_model = WhisperModel(WHISPER_MULTILINGUAL_SIZE, device="cpu", compute_type="int8")
+    return _multilingual_model
+
+
 def _get_model():
     global _model
     if _model is None:
@@ -56,7 +76,7 @@ def _get_model():
     return _model
 
 
-def transcribe_audio(audio_bytes: bytes, filename_hint: str = "audio.webm") -> dict:
+def transcribe_audio(audio_bytes: bytes, filename_hint: str = "audio.webm", language: str = "en") -> dict:
     """
     Transcribes a recorded audio clip (webm/mp4/ogg/wav — whatever the
     browser's MediaRecorder produced; ffmpeg via PyAV decodes it) and
@@ -71,10 +91,14 @@ def transcribe_audio(audio_bytes: bytes, filename_hint: str = "audio.webm") -> d
             tmp.write(audio_bytes)
             tmp_path = tmp.name
 
-        model = _get_model()
-        segments, info = model.transcribe(
-            tmp_path, beam_size=5, vad_filter=True, initial_prompt=KENYA_CONTEXT_PROMPT,
-        )
+        if language == "sw":
+            segments, info = _get_multilingual_model().transcribe(
+                tmp_path, beam_size=5, vad_filter=True, language="sw", initial_prompt=SWAHILI_CONTEXT_PROMPT,
+            )
+        else:
+            segments, info = _get_model().transcribe(
+                tmp_path, beam_size=5, vad_filter=True, initial_prompt=KENYA_CONTEXT_PROMPT,
+            )
         text = " ".join(segment.text.strip() for segment in segments).strip()
 
         if not text:

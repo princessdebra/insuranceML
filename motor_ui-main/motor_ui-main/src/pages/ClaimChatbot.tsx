@@ -2,14 +2,13 @@ import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import MemberLayout from "@/layouts/MemberLayout";
 import AnalystLayout from "@/layouts/AnalystLayout";
-import { checkCoverage, getMemberPolicies, createClaim, submitMemberClaim, assessNarrative, ensureOllamaReady, uploadDocument, searchMembers, ExtractedIntakeFacts, MemberSearchResult } from "@/lib/api";
+import { checkCoverage, getMemberPolicies, createClaim, submitMemberClaim, assessNarrative, ensureOllamaReady, searchMembers, ExtractedIntakeFacts, MemberSearchResult } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
-import { Calendar } from "@/components/ui/calendar";
 import { format } from "date-fns";
 import { useSpeechToText } from "@/hooks/useSpeechToText";
 import { findSimilarRoads } from "@/lib/kenyaRoads";
@@ -33,39 +32,20 @@ const RESPONSES = {
     `Let's look into ${name}'s policy. What type of claim are we initiating today?`,
     `Ready to log ${name}'s claim. First, please select the claim type below:`
   ],
-  ASK_DATE: [
-    "Please select the date of the incident from the calendar:",
-    "When did this happen? Please pick the date below:",
-    "To process this, I'll need the exact date of the incident:",
-    "Could you indicate the date of the occurrence on this calendar?",
-    "Got it. Now, please select the incident date:"
+  // The single, combined "describe what happened" question that replaces the
+  // old separate date/driver/location/brief-description/narrative steps --
+  // the bracketed hints tell the claimant everything the removed questions
+  // used to ask, so one detailed answer can cover all of it. Whatever this
+  // doesn't clearly cover gets asked as a single, targeted live follow-up
+  // (see ASK_NARRATIVE_FOLLOWUP) instead of a fixed sequence of questions.
+  ASK_FULL_NARRATIVE: [
+    "Let's get started. Please describe the incident in detail — mention the date it happened, where it happened, who was driving, and whether it was reported to police or if there were any witnesses or injuries.",
+    "To file this claim, describe what happened in as much detail as you can — include the date, the location, who was driving, and whether police were involved or anyone witnessed it or got hurt.",
+    "Tell me the full story of what happened: when, where, who was driving, and whether police, witnesses, or injuries were involved.",
   ],
-  ASK_DRIVER: [
-    "Who was driving the vehicle?",
-    "May I know who was behind the wheel at the time?",
-    "Who was the operator of the vehicle during the incident?",
-    "Please specify the driver at the time of the event:"
-  ],
-  ASK_DRIVER_NAME: [
-    "Please enter the full name of the driver:",
-    "I'll need the driver's full legal name, please:",
-    "Who exactly was driving? Please type their full name:",
-    "What is the name of the person who was driving?",
-    "Kindly provide the driver's name for our records:"
-  ],
-  ASK_LOCATION: [
-    "In which area or street did the incident happen?",
-    "Where exactly did this occur? (Street, Area, or Landmark)",
-    "Could you provide the location of the incident?",
-    "I need the incident location. Where did it take place?",
-    "Please specify the street or neighborhood where this happened:"
-  ],
-  ASK_DESCRIPTION: [
-    "Please provide a very brief description of the incident for the coverage check.",
-    "Briefly describe what happened so I can check your coverage.",
-    "Give me a short summary of the event (e.g., 'Rear-end collision').",
-    "What's the high-level summary of the incident?",
-    "In a few words, tell me what happened during the incident."
+  ASK_NARRATIVE_FOLLOWUP_INTRO: [
+    "Thanks — just a couple of things I need before I can check your coverage: ",
+    "Almost there, I just need a bit more detail: ",
   ],
   ANALYZING_COVERAGE: [
     "Analyzing your policy rules and verifying driver authority...",
@@ -87,13 +67,6 @@ const RESPONSES = {
     "Finalizing claim registration and notifying our assessment team...",
     "Generating your unique claim ID and dispatching an assessor...",
     "Submitting your details to the claims department. Please wait..."
-  ],
-  ASK_NARRATIVE: [
-    "Please provide a detailed narrative of the accident for the assessor.",
-    "I need a detailed account of how the accident happened. What are the specifics?",
-    "Could you describe the event in detail for our assessment team?",
-    "Tell me the full story. How did the incident unfold?",
-    "Please type a full description of the events leading up to the damage:"
   ],
   ANALYZING_NARRATIVE: [
     "Let me make sure I've got the full picture...",
@@ -141,19 +114,12 @@ const RESPONSES = {
     "Please briefly describe the injuries.",
     "Could you give a short description of the injuries sustained?",
   ],
-  ASK_COST: [
-    "What is your total estimated claim or incident-related cost in KES?",
-    "How much do you estimate the overall costs or expenses will be (KES)?",
-    "Please provide a rough estimate of the total incident costs in KES:",
-    "What's the ballpark figure for the total expenses in KES?",
-    "Kindly input the estimated claim or loss value in Kenyan Shillings:"
-  ],
-  ASK_PHOTOS: [
-    "Finally, please upload photos of the damage to complete the submission.",
-    "Almost done! Please upload visual evidence of the damage.",
-    "I'll need some photos of the incident to wrap this up.",
-    "Please attach photos showing the damage for our assessors.",
-    "To finish, kindly upload any photos you have of the scene and damage."
+  // Last combined step: estimated cost + photos together in one card,
+  // instead of two separate questions.
+  ASK_FINAL_STEP: [
+    "Last step — what's your estimated cost in KES, and please attach any photos of the damage.",
+    "Almost done: give me a rough cost estimate in KES and upload any damage photos you have, then submit.",
+    "Final step. Enter your estimated cost in KES and attach photos of the damage to wrap this up.",
   ],
   SUBMITTING: [
     "Uploading evidence and analyzing submission...",
@@ -269,13 +235,40 @@ export default function ClaimChatbot({ analystMode = false }: { analystMode?: bo
 
   const [formData, setFormData] = useState(formDataRef.current);
   const [photos, setPhotos] = useState<File[]>([]);
-  const [policeAbstract, setPoliceAbstract] = useState<File | null>(null);
-  const [uploadingAbstract, setUploadingAbstract] = useState(false);
   const [idDocument, setIdDocument] = useState<File | null>(null);
+
+  // The one combined "third party / police / witnesses / injuries" step --
+  // only the facts the narrative extraction couldn't confidently determine
+  // are actually shown to the claimant, all in a single card instead of a
+  // sequence of separate questions.
+  const [remainingDetails, setRemainingDetails] = useState<{
+    third_party_involved: "Yes" | "No" | null;
+    third_party_details: string;
+    police_reported: "Yes" | "No" | null;
+    police_ob_number: string;
+    witnesses_present: "Yes" | "No" | null;
+    witness_details: string;
+    injuries_reported: "Yes" | "No" | null;
+    injury_details: string;
+  }>({
+    third_party_involved: null,
+    third_party_details: "",
+    police_reported: null,
+    police_ob_number: "",
+    witnesses_present: null,
+    witness_details: "",
+    injuries_reported: null,
+    injury_details: "",
+  });
+
+  // Final combined step's cost estimate -- entered inline on the same card
+  // as the photo picker, instead of as its own separate question.
+  const [finalCostInput, setFinalCostInput] = useState("");
 
   // Agentic narrative intake: how many clarifying follow-ups we've asked
   // this claim, so the loop can't run forever if the claimant keeps
-  // giving vague answers.
+  // giving vague answers. Capped at 1 round for the combined-narrative flow
+  // -- one live follow-up message is the whole point, not another sequence.
   const narrativeClarifyRoundRef = useRef(0);
 
   // Facts the narrative-sufficiency check already found explicit answers
@@ -419,450 +412,209 @@ export default function ClaimChatbot({ analystMode = false }: { analystMode?: bo
   // --- LOGIC HANDLERS ---
 
   const handleClaimTypeSelect = async (type: string) => {
-    addUserMessage(type);
-    updateForm({ claim_type: type.toLowerCase() }); // Use helper
-    setStep("ASK_DATE");
-    await addBotMessage(getRand(RESPONSES.ASK_DATE),
-      <div className="mt-1 bg-card p-2 rounded-xl border shadow-lg w-fit">
-        <Calendar mode="single" onSelect={(date) => date && handleDateSelect(date)} disabled={(date) => date > new Date()} />
-      </div>
-    );
-  };
-
-  const handleDateSelect = async (date: Date) => {
-    const formattedDate = format(date, "yyyy-MM-dd");
-    addUserMessage(format(date, "PPP"));
-    updateForm({ incident_date: formattedDate }); // Use helper
-    setStep("ASK_DRIVER");
-    await addBotMessage(getRand(RESPONSES.ASK_DRIVER),
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleDriverSelect("ME")}>
-          {analystMode ? `It was ${memberName.split(" ")[0]}` : "It was me"}
-        </Button>
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleDriverSelect("OTHER")}>Someone else</Button>
-      </div>
-    );
-  };
-
-  const handleDriverSelect = async (choice: "ME" | "OTHER") => {
-    if (choice === "ME") {
-      addUserMessage(analystMode ? `${memberName} was driving` : "I was driving");
-      updateForm({ driver_name: memberName }); // Use helper
-      askLocation();
-    } else {
-      addUserMessage(`Someone else was driving`);
-      setStep("ASK_DRIVER_NAME");
-      await addBotMessage(getRand(RESPONSES.ASK_DRIVER_NAME));
-    }
-  };
-
-  const askLocation = async () => {
-    setStep("ASK_LOCATION");
-    await addBotMessage(getRand(RESPONSES.ASK_LOCATION));
-  };
-
-  // --- STRUCTURED FOLLOW-UP QUESTIONS ---
-  // Asked once the narrative is deemed sufficient, before cost/photos. These
-  // capture facts the fraud-detection models need as deliberate, confirmed
-  // answers rather than hoping the claimant happens to mention them in prose.
-  //
-  // Each has a plain "ask blind" version (below) and a "confirm what the
-  // narrative already said" version -- proceedPastNarrative/proceedToPolice/
-  // proceedToWitnesses/proceedToInjuries pick between them using
-  // narrativeGuessesRef, so a narrative that already clearly answered a
-  // question gets a one-click confirmation instead of being asked as if
-  // nothing was said.
-
-  const proceedPastNarrative = () => {
-    const facts = narrativeGuessesRef.current;
-    if (facts.third_party_involved === "Yes") confirmThirdPartyYes(facts.third_party_summary || "");
-    else if (facts.third_party_involved === "No") confirmThirdPartyNo();
-    else askThirdParty();
-  };
-
-  const confirmThirdPartyYes = async (summary: string) => {
-    setStep("CONFIRM_THIRD_PARTY");
-    await addBotMessage(
-      summary
-        ? `Sounds like another party was involved — ${summary}. Is that right?`
-        : "Sounds like another party was involved in this incident — is that right?",
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Yes, that's right");
-          updateForm({ third_party_involved: "Yes", third_party_details: summary || "" });
-          askThirdPartyFled();
-        }}>Yes, that's right</Button>
-        <Button variant="outline" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Not quite — let me explain");
-          askThirdParty();
-        }}>Not quite, let me explain</Button>
-      </div>
-    );
-  };
-
-  const confirmThirdPartyNo = async () => {
-    setStep("CONFIRM_THIRD_PARTY");
-    await addBotMessage(
-      "Sounds like this was a single-vehicle incident, no other party involved — is that right?",
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Yes, that's right");
-          updateForm({ third_party_involved: "No", third_party_details: "N/A", third_party_fled: "N/A" });
-          proceedToPolice();
-        }}>Yes, that's right</Button>
-        <Button variant="outline" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Actually, let me explain");
-          askThirdParty();
-        }}>Actually, let me explain</Button>
-      </div>
-    );
-  };
-
-  const proceedToPolice = () => {
-    const facts = narrativeGuessesRef.current;
-    if (facts.police_reported === "Yes") confirmPoliceYes();
-    else if (facts.police_reported === "No") confirmPoliceNo();
-    else askPolice();
-  };
-
-  const confirmPoliceYes = async () => {
-    setStep("CONFIRM_POLICE");
-    await addBotMessage(
-      "Sounds like this was reported to police — is that right?",
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Yes, that's right");
-          updateForm({ police_reported: "Yes" });
-          askPoliceAbstractUpload();
-        }}>Yes, that's right</Button>
-        <Button variant="outline" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Not quite — let me clarify");
-          askPolice();
-        }}>Not quite, let me clarify</Button>
-      </div>
-    );
-  };
-
-  const confirmPoliceNo = async () => {
-    setStep("CONFIRM_POLICE");
-    await addBotMessage(
-      "Sounds like this wasn't reported to police — is that right?",
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Yes, that's right");
-          updateForm({ police_reported: "No", police_ob_number: "N/A" });
-          proceedToWitnesses();
-        }}>Yes, that's right</Button>
-        <Button variant="outline" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Actually, it was reported");
-          askPolice();
-        }}>Actually, it was reported</Button>
-      </div>
-    );
-  };
-
-  const proceedToWitnesses = () => {
-    const facts = narrativeGuessesRef.current;
-    if (facts.witnesses_present === "Yes") confirmWitnessesYes();
-    else if (facts.witnesses_present === "No") confirmWitnessesNo();
-    else askWitnesses();
-  };
-
-  const confirmWitnessesYes = async () => {
-    setStep("CONFIRM_WITNESSES");
-    await addBotMessage(
-      "Sounds like there were witnesses — is that right?",
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Yes, that's right");
-          updateForm({ witnesses_present: "Yes" });
-          setStep("ASK_WITNESS_DETAILS");
-          addBotMessage(getRand(RESPONSES.ASK_WITNESS_DETAILS));
-        }}>Yes, that's right</Button>
-        <Button variant="outline" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Not quite — let me clarify");
-          askWitnesses();
-        }}>Not quite, let me clarify</Button>
-      </div>
-    );
-  };
-
-  const confirmWitnessesNo = async () => {
-    setStep("CONFIRM_WITNESSES");
-    await addBotMessage(
-      "Sounds like there were no witnesses — is that right?",
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Yes, that's right");
-          updateForm({ witnesses_present: "No", witness_details: "N/A" });
-          proceedToInjuries();
-        }}>Yes, that's right</Button>
-        <Button variant="outline" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Actually, there were witnesses");
-          askWitnesses();
-        }}>Actually, there were witnesses</Button>
-      </div>
-    );
-  };
-
-  const proceedToInjuries = () => {
-    const facts = narrativeGuessesRef.current;
-    if (facts.injuries_reported === "Yes") confirmInjuriesYes();
-    else if (facts.injuries_reported === "No") confirmInjuriesNo();
-    else askInjuries();
-  };
-
-  const confirmInjuriesYes = async () => {
-    setStep("CONFIRM_INJURIES");
-    await addBotMessage(
-      "Sounds like there were injuries — is that right?",
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Yes, that's right");
-          updateForm({ injuries_reported: "Yes" });
-          setStep("ASK_INJURY_DETAILS");
-          addBotMessage(getRand(RESPONSES.ASK_INJURY_DETAILS));
-        }}>Yes, that's right</Button>
-        <Button variant="outline" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Not quite — let me clarify");
-          askInjuries();
-        }}>Not quite, let me clarify</Button>
-      </div>
-    );
-  };
-
-  const confirmInjuriesNo = async () => {
-    setStep("CONFIRM_INJURIES");
-    await addBotMessage(
-      "Sounds like there were no injuries — is that right?",
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Yes, that's right");
-          updateForm({ injuries_reported: "No", injury_details: "N/A" });
-          setStep("ASK_DETAILED_COST");
-          addBotMessage(getRand(RESPONSES.ASK_COST));
-        }}>Yes, that's right</Button>
-        <Button variant="outline" className="rounded-full font-bold" onClick={() => {
-          addUserMessage("Actually, there were injuries");
-          askInjuries();
-        }}>Actually, there were injuries</Button>
-      </div>
-    );
-  };
-
-  const askThirdParty = async () => {
-    setStep("ASK_THIRD_PARTY");
-    await addBotMessage(getRand(RESPONSES.ASK_THIRD_PARTY),
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleThirdPartySelect(true)}>Yes, another party was involved</Button>
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleThirdPartySelect(false)}>No, single-vehicle incident</Button>
-      </div>
-    );
-  };
-
-  const handleThirdPartySelect = async (involved: boolean) => {
-    addUserMessage(involved ? "Yes, another party was involved" : "No, single-vehicle incident");
-    if (involved) {
-      updateForm({ third_party_involved: "Yes" });
-      setStep("ASK_THIRD_PARTY_DETAILS");
-      await addBotMessage(getRand(RESPONSES.ASK_THIRD_PARTY_DETAILS));
-    } else {
-      updateForm({ third_party_involved: "No", third_party_details: "N/A", third_party_fled: "N/A" });
-      proceedToPolice();
-    }
-  };
-
-  const askThirdPartyFled = async () => {
-    setStep("ASK_THIRD_PARTY_FLED");
-    await addBotMessage(getRand(RESPONSES.ASK_THIRD_PARTY_FLED),
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleThirdPartyFledSelect(true)}>Yes, they left</Button>
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleThirdPartyFledSelect(false)}>No, we exchanged details</Button>
-      </div>
-    );
-  };
-
-  const handleThirdPartyFledSelect = async (fled: boolean) => {
-    addUserMessage(fled ? "Yes, they left the scene" : "No, we exchanged details");
-    updateForm({ third_party_fled: fled ? "Yes" : "No" });
-    askOtherVehiclePosition();
-  };
-
-  // Asked directly rather than left for the physics engine to guess from
-  // narrative wording (or default to a generic layout) -- the claimant is
-  // the one person who actually knows where the other vehicle was, so
-  // asking them here means the accident reconstruction can match what they
-  // described instead of contradicting it.
-  const askOtherVehiclePosition = async () => {
-    setStep("ASK_OTHER_VEHICLE_POSITION");
-    await addBotMessage(getRand(RESPONSES.ASK_OTHER_VEHICLE_POSITION),
-      <div className="flex flex-wrap gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleOtherVehiclePositionSelect("behind me (rear-end)", "Behind me")}>Behind me</Button>
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleOtherVehiclePositionSelect("in front of me / oncoming (head-on)", "In front of me / oncoming")}>In front of me / oncoming</Button>
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleOtherVehiclePositionSelect("to my left side", "To my left side")}>To my left side</Button>
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleOtherVehiclePositionSelect("to my right side", "To my right side")}>To my right side</Button>
-        <Button variant="outline" className="rounded-full font-bold" onClick={() => handleOtherVehiclePositionSelect("not sure", "I'm not sure")}>I'm not sure</Button>
-      </div>
-    );
-  };
-
-  const handleOtherVehiclePositionSelect = async (value: string, displayLabel: string) => {
-    addUserMessage(displayLabel);
-    updateForm({ other_vehicle_position: value });
-    proceedToPolice();
-  };
-
-  const askPolice = async () => {
-    setStep("ASK_POLICE");
-    await addBotMessage(getRand(RESPONSES.ASK_POLICE),
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handlePoliceSelect(true)}>Yes</Button>
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handlePoliceSelect(false)}>No</Button>
-      </div>
-    );
-  };
-
-  const handlePoliceSelect = async (reported: boolean) => {
-    addUserMessage(reported ? "Yes, it was reported" : "No, not reported");
-    if (reported) {
-      updateForm({ police_reported: "Yes" });
-      askPoliceAbstractUpload();
-    } else {
-      updateForm({ police_reported: "No", police_ob_number: "N/A" });
-      proceedToWitnesses();
-    }
-  };
-
-  // A photo of the police abstract usually already contains the OB number
-  // -- ask for the photo here (right when police involvement is confirmed)
-  // and read it via OCR, instead of asking the claimant to separately type
-  // a number that's sitting right there in the document they have.
-  //
-  // Doesn't apply in analyst mode: the analyst is on a phone call with the
-  // caller, not holding a physical document to photograph, so this would
-  // ask for something they can't possibly have in the moment -- go
-  // straight to asking the caller for the OB number verbally instead.
-  const askPoliceAbstractUpload = async () => {
-    if (analystMode) {
-      askObNumberTyped();
+    // Domestic Package claims (burglary, fire, water damage etc.) don't map
+    // onto this flow's driver/other-vehicle questions at all -- hand off to
+    // the dedicated Domestic conversational intake instead of continuing a
+    // Motor-shaped conversation. Only for member self-service: an analyst on
+    // the phone with a caller stays in this flow (no separate Domestic
+    // analyst form exists yet, unlike Marine's AnalystMarineClaimForm).
+    if (type === "Domestic" && !analystMode) {
+      addUserMessage(type);
+      navigate("/member/file-domestic-claim");
       return;
     }
-    setStep("ASK_POLICE_ABSTRACT_UPLOAD");
-    await addBotMessage("Do you have a photo of the police abstract? Upload it and I'll pull the OB number from it.");
+    // Marine (Hull/Cargo/Goods-in-Transit) has its own dedicated
+    // conversational intake (MarineClaimChatbot.tsx) for the same reason
+    // Domestic does -- its questions (vessel speed/heading, shipment
+    // quantities, transporter details) have nothing to do with this flow's
+    // driver/other-vehicle questions. Without this redirect, selecting
+    // "Marine" here silently fell through into the Motor-shaped flow below
+    // and asked vehicle-operator questions that make no sense for a cargo
+    // or vessel loss. Member self-service only -- an analyst on the phone
+    // still has AnalystMarineClaimForm.tsx for the same claim types.
+    if (type === "Marine" && !analystMode) {
+      addUserMessage(type);
+      navigate("/member/file-marine-claim");
+      return;
+    }
+    addUserMessage(type);
+    updateForm({ claim_type: type.toLowerCase() }); // Use helper
+    setStep("ASK_FULL_NARRATIVE");
+    await addBotMessage(getRand(RESPONSES.ASK_FULL_NARRATIVE));
   };
 
-  const askObNumberTyped = async () => {
-    setStep("ASK_OB_NUMBER");
-    await addBotMessage(getRand(RESPONSES.ASK_OB_NUMBER));
-  };
+  // --- MAX-3-QUESTIONS NARRATIVE INTAKE ---
+  // The claimant's very first answer (ASK_FULL_NARRATIVE) is one combined
+  // "describe what happened" question with bracketed hints covering
+  // everything the old separate date/driver/location/third-party/police/
+  // witness/injury questions used to ask individually. This extracts as much
+  // as it can from that single answer, asks ONE live follow-up only for
+  // whatever's still missing, then moves straight to coverage check and
+  // claim creation -- no fixed sequence of questions after that.
 
-  const skipPoliceAbstractUpload = () => {
-    addUserMessage("I don't have a photo — I'll type it in");
-    setPoliceAbstract(null);
-    askObNumberTyped();
-  };
+  const handleFullNarrativeSubmit = async (val: string) => {
+    const combinedNarrative = formDataRef.current.narrative
+      ? `${formDataRef.current.narrative}\n\n${val}`
+      : val;
+    updateForm({ narrative: combinedNarrative, brief_description: combinedNarrative.slice(0, 300) });
 
-  const handlePoliceAbstractUpload = async () => {
-    if (!policeAbstract) return;
-    const file = policeAbstract;
-    addUserMessage(`Uploading ${file.name}`);
-    setPoliceAbstract(null);
-    setStep("PROCESSING");
-    setUploadingAbstract(true);
-    await addBotMessage(getRand(["Reading the document...","Extracting details from the abstract..."]));
+    await addBotMessage(getRand(RESPONSES.ANALYZING_NARRATIVE));
+    let assessment: { sufficient: boolean; clarifying_question: string | null; extracted_facts?: ExtractedIntakeFacts };
     try {
-      const res = await uploadDocument({
-        claimId: formDataRef.current.claim_id,
-        party: "member",
-        documentType: "police_abstract",
-        uploaderId: formDataRef.current.member_id,
-        file,
+      assessment = await assessNarrative({
+        narrative: combinedNarrative,
+        claim_type: formDataRef.current.claim_type,
+        round: narrativeClarifyRoundRef.current,
+        full_extraction: true,
       });
-      setUploadingAbstract(false);
-      const obNumber = (res.parsed_fields?.ob_number as string) || "";
-      if (res.success && obNumber) {
-        setStep("CONFIRM_OB_NUMBER");
-        await addBotMessage(
-          `I read the OB number as: ${obNumber} — is that correct?`,
-          <div className="flex gap-2 mt-3">
-            <Button variant="secondary" className="rounded-full font-bold" onClick={() => {
-              addUserMessage("Yes, that's correct");
-              updateForm({ police_ob_number: obNumber });
-              proceedToWitnesses();
-            }}>Yes, that's correct</Button>
-            <Button variant="outline" className="rounded-full font-bold" onClick={() => {
-              addUserMessage("No, let me type it");
-              askObNumberTyped();
-            }}>No, let me type it</Button>
-          </div>
-        );
-      } else {
-        await addBotMessage("I couldn't clearly read the OB number from that photo — could you type it in?");
-        askObNumberTyped();
-      }
     } catch (err) {
-      setUploadingAbstract(false);
-      await addBotMessage("Upload failed — could you just type the OB number instead?");
-      askObNumberTyped();
+      console.error("Narrative assessment failed, proceeding with what we have", err);
+      assessment = { sufficient: true, clarifying_question: null, extracted_facts: {} };
     }
+    narrativeGuessesRef.current = assessment.extracted_facts || {};
+    applyExtractedCoreFacts();
+    await resolveNarrativeFollowUp(assessment);
   };
 
-  const askWitnesses = async () => {
-    setStep("ASK_WITNESSES");
-    await addBotMessage(getRand(RESPONSES.ASK_WITNESSES),
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleWitnessesSelect(true)}>Yes</Button>
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleWitnessesSelect(false)}>No</Button>
-      </div>
-    );
-  };
-
-  const handleWitnessesSelect = async (present: boolean) => {
-    addUserMessage(present ? "Yes, there were witnesses" : "No witnesses");
-    if (present) {
-      updateForm({ witnesses_present: "Yes" });
-      setStep("ASK_WITNESS_DETAILS");
-      await addBotMessage(getRand(RESPONSES.ASK_WITNESS_DETAILS));
-    } else {
-      updateForm({ witnesses_present: "No", witness_details: "N/A" });
-      proceedToInjuries();
+  const handleNarrativeFollowupSubmit = async (val: string) => {
+    const combinedNarrative = `${formDataRef.current.narrative}\n\n${val}`;
+    updateForm({ narrative: combinedNarrative, brief_description: combinedNarrative.slice(0, 300) });
+    await addBotMessage(getRand(RESPONSES.ANALYZING_NARRATIVE));
+    try {
+      const assessment = await assessNarrative({
+        narrative: combinedNarrative,
+        claim_type: formDataRef.current.claim_type,
+        round: narrativeClarifyRoundRef.current,
+        full_extraction: true,
+      });
+      narrativeGuessesRef.current = { ...narrativeGuessesRef.current, ...(assessment.extracted_facts || {}) };
+      applyExtractedCoreFacts();
+    } catch (err) {
+      console.error("Follow-up narrative assessment failed, proceeding with what we have", err);
     }
+    proceedToCoverageOrFallback();
   };
 
-  const askInjuries = async () => {
-    setStep("ASK_INJURIES");
-    await addBotMessage(getRand(RESPONSES.ASK_INJURIES),
-      <div className="flex gap-2 mt-3">
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleInjuriesSelect(true)}>Yes</Button>
-        <Button variant="secondary" className="rounded-full font-bold" onClick={() => handleInjuriesSelect(false)}>No</Button>
-      </div>
-    );
+  // Pulls incident_date/incident_location/driver_name straight into the form
+  // the moment the extraction finds them -- these are hard-required inputs
+  // to checkCoverage(), so they need to land on formDataRef regardless of
+  // which round they were found in.
+  const applyExtractedCoreFacts = () => {
+    const f = narrativeGuessesRef.current;
+    const updates: Partial<typeof formDataRef.current> = {};
+    if (f.incident_date) updates.incident_date = f.incident_date;
+    if (f.incident_location) updates.incident_location = f.incident_location;
+    if (f.driver_name) updates.driver_name = f.driver_name;
+    if (f.estimated_cost != null) updates.estimated_cost = String(f.estimated_cost);
+    if (Object.keys(updates).length) updateForm(updates);
   };
 
-  const handleInjuriesSelect = async (injured: boolean) => {
-    addUserMessage(injured ? "Yes, there were injuries" : "No injuries");
-    if (injured) {
-      updateForm({ injuries_reported: "Yes" });
-      setStep("ASK_INJURY_DETAILS");
-      await addBotMessage(getRand(RESPONSES.ASK_INJURY_DETAILS));
-    } else {
-      updateForm({ injuries_reported: "No", injury_details: "N/A" });
-      setStep("ASK_DETAILED_COST");
-      await addBotMessage(getRand(RESPONSES.ASK_COST));
+  const resolveNarrativeFollowUp = async (assessment: { sufficient: boolean; clarifying_question: string | null }) => {
+    const missingCritical: string[] = [];
+    if (!formDataRef.current.incident_date) missingCritical.push("the exact date it happened");
+    if (!formDataRef.current.incident_location) missingCritical.push("where it happened");
+    if (!formDataRef.current.driver_name) missingCritical.push("who was driving");
+
+    const needsFollowUp = missingCritical.length > 0 || (!assessment.sufficient && !!assessment.clarifying_question);
+
+    if (needsFollowUp && narrativeClarifyRoundRef.current < 1) {
+      narrativeClarifyRoundRef.current += 1;
+      const parts: string[] = [];
+      if (missingCritical.length) parts.push(`could you tell me ${missingCritical.join(", ")}`);
+      if (!assessment.sufficient && assessment.clarifying_question) parts.push(assessment.clarifying_question);
+      setStep("ASK_NARRATIVE_FOLLOWUP");
+      await addBotMessage(getRand(RESPONSES.ASK_NARRATIVE_FOLLOWUP_INTRO) + parts.join(". Also, "));
+      return;
     }
+
+    proceedToCoverageOrFallback();
   };
 
-  // ASK_THIRD_PARTY / ASK_THIRD_PARTY_FLED / ASK_POLICE / ASK_WITNESSES /
-  // ASK_INJURIES only ever advanced via their Yes/No buttons -- typing a
-  // free-text answer at any of those steps (e.g. "I'm not sure") matched no
-  // branch in handleSend below and the bot just went silent. This parses a
-  // typed answer the same way a button click would; genuinely ambiguous
-  // text ("I don't know") re-asks with the buttons rather than guessing.
-  const parseYesNo = (text: string): boolean | null => {
-    const t = text.trim().toLowerCase();
-    if (/^(y|yes|yeah|yep|correct|true|affirmative)\b/.test(t) || /\byes\b/.test(t)) return true;
-    if (/^(n|no|nope|negative|false)\b/.test(t) || /\bno\b/.test(t)) return false;
-    return null;
+  // Capped at one clarification round -- if the claimant still hasn't given
+  // a date/location after that, fall back to asking those two directly
+  // rather than looping forever, since checkCoverage hard-requires them.
+  const proceedToCoverageOrFallback = async () => {
+    if (!formDataRef.current.incident_date || !formDataRef.current.incident_location) {
+      setStep("ASK_LOCATION_DATE_FALLBACK");
+      await addBotMessage("I still need the date and location to check your coverage — please give me both (e.g. \"12 March 2026, Mombasa Road\").");
+      return;
+    }
+    if (!formDataRef.current.driver_name) updateForm({ driver_name: memberName });
+    setStep("PROCESSING");
+    triggerCoverageCheck();
+  };
+
+  // Called once the claim is created -- decides whether the combined
+  // third-party/police/witness/injury card is even needed. Anything the
+  // narrative extraction already confidently answered is applied directly;
+  // only genuinely unknown facts get shown, all in one card.
+  const proceedToRemainingDetails = () => {
+    const facts = narrativeGuessesRef.current;
+    const updates: Partial<typeof formDataRef.current> = {};
+    if (facts.third_party_involved === "No") {
+      updates.third_party_involved = "No"; updates.third_party_details = "N/A";
+      updates.third_party_fled = "N/A"; updates.other_vehicle_position = "N/A";
+    } else if (facts.third_party_involved === "Yes") {
+      updates.third_party_involved = "Yes";
+      updates.third_party_fled = "Unknown"; updates.other_vehicle_position = "Not specified";
+      if (facts.third_party_summary) updates.third_party_details = facts.third_party_summary;
+    }
+    if (facts.police_reported === "No") { updates.police_reported = "No"; updates.police_ob_number = "N/A"; }
+    else if (facts.police_reported === "Yes") { updates.police_reported = "Yes"; }
+    if (facts.witnesses_present === "No") { updates.witnesses_present = "No"; updates.witness_details = "N/A"; }
+    else if (facts.witnesses_present === "Yes") { updates.witnesses_present = "Yes"; }
+    if (facts.injuries_reported === "No") { updates.injuries_reported = "No"; updates.injury_details = "N/A"; }
+    else if (facts.injuries_reported === "Yes") { updates.injuries_reported = "Yes"; }
+    if (Object.keys(updates).length) updateForm(updates);
+
+    const needsThirdPartyDetails = facts.third_party_involved === "Yes" && !facts.third_party_summary;
+    const stillUnknown =
+      facts.third_party_involved == null || facts.police_reported == null ||
+      facts.witnesses_present == null || facts.injuries_reported == null ||
+      needsThirdPartyDetails || facts.police_reported === "Yes" ||
+      facts.witnesses_present === "Yes" || facts.injuries_reported === "Yes";
+
+    if (!stillUnknown) {
+      proceedToFinalStep();
+      return;
+    }
+
+    setRemainingDetails({
+      third_party_involved: facts.third_party_involved ?? null,
+      third_party_details: facts.third_party_summary || "",
+      police_reported: facts.police_reported ?? null,
+      police_ob_number: "",
+      witnesses_present: facts.witnesses_present ?? null,
+      witness_details: "",
+      injuries_reported: facts.injuries_reported ?? null,
+      injury_details: "",
+    });
+    setStep("ASK_REMAINING_DETAILS");
+    addBotMessage("Just a few quick items before your estimated cost and photos:");
+  };
+
+  const submitRemainingDetails = () => {
+    const r = remainingDetails;
+    if (r.third_party_involved == null || r.police_reported == null || r.witnesses_present == null || r.injuries_reported == null) return;
+    addUserMessage("Here are the remaining details.");
+    updateForm({
+      third_party_involved: r.third_party_involved,
+      third_party_details: r.third_party_involved === "Yes" ? (r.third_party_details || "Not specified") : "N/A",
+      third_party_fled: r.third_party_involved === "Yes" ? "Unknown" : "N/A",
+      other_vehicle_position: r.third_party_involved === "Yes" ? "Not specified" : "N/A",
+      police_reported: r.police_reported,
+      police_ob_number: r.police_reported === "Yes" ? (r.police_ob_number || "Not provided") : "N/A",
+      witnesses_present: r.witnesses_present,
+      witness_details: r.witnesses_present === "Yes" ? (r.witness_details || "Not specified") : "N/A",
+      injuries_reported: r.injuries_reported,
+      injury_details: r.injuries_reported === "Yes" ? (r.injury_details || "Not specified") : "N/A",
+    });
+    proceedToFinalStep();
+  };
+
+  const proceedToFinalStep = async () => {
+    setStep("ASK_FINAL_STEP");
+    await addBotMessage(getRand(RESPONSES.ASK_FINAL_STEP));
   };
 
   const handleSend = async () => {
@@ -872,137 +624,20 @@ export default function ClaimChatbot({ analystMode = false }: { analystMode?: bo
     setInputValue("");
     addUserMessage(val);
 
-    if (step === "ASK_DRIVER_NAME") {
-      updateForm({ driver_name: val });
-      askLocation();
-    } else if (step === "ASK_LOCATION") {
-      updateForm({ incident_location: val });
-      setStep("ASK_DESCRIPTION");
-      await addBotMessage(getRand(RESPONSES.ASK_DESCRIPTION));
-    } else if (step === "ASK_DESCRIPTION") {
-      updateForm({ brief_description: val }); // CRITICAL: This updates the ref immediately
+    if (step === "ASK_FULL_NARRATIVE") {
+      await handleFullNarrativeSubmit(val);
+    } else if (step === "ASK_NARRATIVE_FOLLOWUP") {
+      await handleNarrativeFollowupSubmit(val);
+    } else if (step === "ASK_LOCATION_DATE_FALLBACK") {
+      // Rare fallback -- the claimant still hasn't given a date/location
+      // after the one follow-up round. Best-effort: whatever they type here
+      // becomes the location; the date falls back to today rather than
+      // blocking submission entirely.
+      if (!formDataRef.current.incident_location) updateForm({ incident_location: val });
+      if (!formDataRef.current.incident_date) updateForm({ incident_date: format(new Date(), "yyyy-MM-dd") });
+      if (!formDataRef.current.driver_name) updateForm({ driver_name: memberName });
       setStep("PROCESSING");
-      triggerCoverageCheck(); // No need to pass data, it will use formDataRef
-    } else if (step === "ASK_NARRATIVE") {
-      // Agentic step: append what the claimant just said to the narrative
-      // built up so far, then ask the LLM whether it's actually detailed
-      // enough -- if not, ask ONE natural follow-up targeting exactly what's
-      // missing, rather than always moving straight to the next form field.
-      const combinedNarrative = formDataRef.current.narrative
-        ? `${formDataRef.current.narrative}\n\n${val}`
-        : val;
-      updateForm({ narrative: combinedNarrative });
-
-      await addBotMessage(getRand(RESPONSES.ANALYZING_NARRATIVE));
-      let sufficient = true;
-      let clarifyingQuestion: string | null = null;
-      try {
-        const assessment = await assessNarrative({
-          narrative: combinedNarrative,
-          claim_type: formDataRef.current.claim_type,
-          round: narrativeClarifyRoundRef.current,
-        });
-        sufficient = assessment.sufficient;
-        clarifyingQuestion = assessment.clarifying_question;
-        narrativeGuessesRef.current = assessment.extracted_facts || {};
-      } catch (err) {
-        console.error("Narrative assessment failed, proceeding anyway", err);
-      }
-
-      if (!sufficient && clarifyingQuestion) {
-        narrativeClarifyRoundRef.current += 1;
-        // Stay on ASK_NARRATIVE -- the next answer gets appended above.
-        await addBotMessage(clarifyingQuestion);
-      } else {
-        proceedPastNarrative();
-      }
-    } else if (step === "ASK_THIRD_PARTY_DETAILS") {
-      updateForm({ third_party_details: val });
-      askThirdPartyFled();
-    } else if (step === "ASK_OB_NUMBER") {
-      updateForm({ police_ob_number: val });
-      proceedToWitnesses();
-    } else if (step === "ASK_WITNESS_DETAILS") {
-      updateForm({ witness_details: val });
-      proceedToInjuries();
-    } else if (step === "ASK_INJURY_DETAILS") {
-      updateForm({ injury_details: val });
-      setStep("ASK_DETAILED_COST");
-      await addBotMessage(getRand(RESPONSES.ASK_COST));
-    } else if (step === "ASK_DETAILED_COST") {
-      updateForm({ estimated_cost: val });
-      setStep("ASK_PHOTOS");
-      await addBotMessage(
-        analystMode
-          ? "Last step. If the caller has emailed or sent photos you have on hand, you can attach them now — otherwise skip ahead, the assessor will capture photos during the on-site inspection."
-          : narrativeSuggestsNoPhotosNeeded(formDataRef.current.narrative)
-            ? "Since there's no vehicle available to photograph, photos are optional here — attach any you have (e.g. the scene, a police report photo) or just submit."
-            : getRand(RESPONSES.ASK_PHOTOS)
-      );
-    } else if (step === "ASK_THIRD_PARTY") {
-      const yn = parseYesNo(val);
-      if (yn === true) {
-        updateForm({ third_party_involved: "Yes" });
-        setStep("ASK_THIRD_PARTY_DETAILS");
-        await addBotMessage(getRand(RESPONSES.ASK_THIRD_PARTY_DETAILS));
-      } else if (yn === false) {
-        updateForm({ third_party_involved: "No", third_party_details: "N/A", third_party_fled: "N/A" });
-        proceedToPolice();
-      } else {
-        await addBotMessage("No worries if you're not sure — could you tap one of the options below, or type \"yes\" or \"no\"?");
-        askThirdParty();
-      }
-    } else if (step === "ASK_THIRD_PARTY_FLED") {
-      const yn = parseYesNo(val);
-      if (yn !== null) {
-        updateForm({ third_party_fled: yn ? "Yes" : "No" });
-        askOtherVehiclePosition();
-      } else {
-        await addBotMessage("Could you tap one of the options below, or type \"yes\" or \"no\"?");
-        askThirdPartyFled();
-      }
-    } else if (step === "ASK_OTHER_VEHICLE_POSITION") {
-      updateForm({ other_vehicle_position: val });
-      proceedToPolice();
-    } else if (step === "ASK_POLICE") {
-      const yn = parseYesNo(val);
-      if (yn === true) {
-        updateForm({ police_reported: "Yes" });
-        askPoliceAbstractUpload();
-      } else if (yn === false) {
-        updateForm({ police_reported: "No", police_ob_number: "N/A" });
-        proceedToWitnesses();
-      } else {
-        await addBotMessage("No worries if you're not sure — could you tap one of the options below, or type \"yes\" or \"no\"?");
-        askPolice();
-      }
-    } else if (step === "ASK_WITNESSES") {
-      const yn = parseYesNo(val);
-      if (yn === true) {
-        updateForm({ witnesses_present: "Yes" });
-        setStep("ASK_WITNESS_DETAILS");
-        await addBotMessage(getRand(RESPONSES.ASK_WITNESS_DETAILS));
-      } else if (yn === false) {
-        updateForm({ witnesses_present: "No", witness_details: "N/A" });
-        proceedToInjuries();
-      } else {
-        await addBotMessage("No worries if you're not sure — could you tap one of the options below, or type \"yes\" or \"no\"?");
-        askWitnesses();
-      }
-    } else if (step === "ASK_INJURIES") {
-      const yn = parseYesNo(val);
-      if (yn === true) {
-        updateForm({ injuries_reported: "Yes" });
-        setStep("ASK_INJURY_DETAILS");
-        await addBotMessage(getRand(RESPONSES.ASK_INJURY_DETAILS));
-      } else if (yn === false) {
-        updateForm({ injuries_reported: "No", injury_details: "N/A" });
-        setStep("ASK_DETAILED_COST");
-        await addBotMessage(getRand(RESPONSES.ASK_COST));
-      } else {
-        await addBotMessage("No worries if you're not sure — could you tap one of the options below, or type \"yes\" or \"no\"?");
-        askInjuries();
-      }
+      triggerCoverageCheck();
     }
   };
 
@@ -1130,11 +765,13 @@ export default function ClaimChatbot({ analystMode = false }: { analystMode?: bo
                 </div>
               </div>
             </div>
-            <Button className="w-full bg-primary py-6 font-bold" onClick={() => { addUserMessage("Moving to final step."); setStep("ASK_NARRATIVE"); addBotMessage(getRand(RESPONSES.ASK_NARRATIVE)); }}>
-              Proceed to Final Submission
+            <Button className="w-full bg-primary py-6 font-bold" onClick={() => { addUserMessage("Moving to final step."); proceedToRemainingDetails(); }}>
+              Continue
             </Button>
           </div>
         );
+      } else {
+        await addBotMessage("We couldn't register your claim just now. Please try again in a moment, or contact us if it keeps happening.");
       }
     } catch (e) { await addBotMessage("Claim registration failed."); }
   };
@@ -1167,24 +804,29 @@ export default function ClaimChatbot({ analystMode = false }: { analystMode?: bo
     await addBotMessage(getRand(RESPONSES.SUBMITTING));
 
     try {
+      // Read from the ref, not the `formData` state -- the cost estimate is
+      // updated via updateForm() in the same click handler that calls this
+      // function, so the `formData` state closure here would still be one
+      // render behind and submit a stale (pre-estimate) value.
+      const current = formDataRef.current;
       const result = await submitMemberClaim({
-        claim_id: formData.claim_id,
-        member_id: formData.member_id,
-        narrative: formData.narrative,
-        estimated_cost: Number(formData.estimated_cost),
-        location: formData.incident_location,
-        incident_date: formData.incident_date,
+        claim_id: current.claim_id,
+        member_id: current.member_id,
+        narrative: current.narrative,
+        estimated_cost: Number(current.estimated_cost),
+        location: current.incident_location,
+        incident_date: current.incident_date,
         photos: selectedPhotos,
-        third_party_involved: formData.third_party_involved,
-        third_party_details: formData.third_party_details,
-        third_party_fled: formData.third_party_fled,
-        other_vehicle_position: formData.other_vehicle_position,
-        police_reported: formData.police_reported,
-        police_ob_number: formData.police_ob_number,
-        witnesses_present: formData.witnesses_present,
-        witness_details: formData.witness_details,
-        injuries_reported: formData.injuries_reported,
-        injury_details: formData.injury_details,
+        third_party_involved: current.third_party_involved,
+        third_party_details: current.third_party_details,
+        third_party_fled: current.third_party_fled,
+        other_vehicle_position: current.other_vehicle_position,
+        police_reported: current.police_reported,
+        police_ob_number: current.police_ob_number,
+        witnesses_present: current.witnesses_present,
+        witness_details: current.witness_details,
+        injuries_reported: current.injuries_reported,
+        injury_details: current.injury_details,
         id_document: finalIdDocument || undefined,
       });
 
@@ -1238,10 +880,98 @@ export default function ClaimChatbot({ analystMode = false }: { analystMode?: bo
               </div>
             ))}
 
-            {step === "ASK_PHOTOS" && (
+            {step === "ASK_REMAINING_DETAILS" && (
+              <div className="flex justify-start gap-3">
+                <Avatar className="size-8 bg-primary text-primary-foreground flex items-center justify-center"><span className="material-symbols-outlined text-sm">psychology</span></Avatar>
+                <div className="bg-card border rounded-2xl p-5 w-full max-w-[85%] shadow-lg space-y-4">
+                  {remainingDetails.third_party_involved == null && (
+                    <div>
+                      <p className="text-xs font-bold mb-1.5">Was another party involved (another vehicle, pedestrian, or object)?</p>
+                      <div className="flex gap-2">
+                        <Button size="sm" variant={remainingDetails.third_party_involved === "Yes" ? "default" : "outline"} className="rounded-full font-bold" onClick={() => setRemainingDetails((r) => ({ ...r, third_party_involved: "Yes" }))}>Yes</Button>
+                        <Button size="sm" variant="outline" className="rounded-full font-bold" onClick={() => setRemainingDetails((r) => ({ ...r, third_party_involved: "No" }))}>No</Button>
+                      </div>
+                    </div>
+                  )}
+                  {remainingDetails.third_party_involved === "Yes" && !remainingDetails.third_party_details && (
+                    <div>
+                      <label className="text-[10px] text-muted-foreground mb-1 block">Other party's details (registration, vehicle type — or "unknown")</label>
+                      <Input value={remainingDetails.third_party_details} onChange={(e) => setRemainingDetails((r) => ({ ...r, third_party_details: e.target.value }))} />
+                    </div>
+                  )}
+
+                  {remainingDetails.police_reported == null && (
+                    <div>
+                      <p className="text-xs font-bold mb-1.5">Was this reported to the police?</p>
+                      <div className="flex gap-2">
+                        <Button size="sm" variant={remainingDetails.police_reported === "Yes" ? "default" : "outline"} className="rounded-full font-bold" onClick={() => setRemainingDetails((r) => ({ ...r, police_reported: "Yes" }))}>Yes</Button>
+                        <Button size="sm" variant="outline" className="rounded-full font-bold" onClick={() => setRemainingDetails((r) => ({ ...r, police_reported: "No" }))}>No</Button>
+                      </div>
+                    </div>
+                  )}
+                  {remainingDetails.police_reported === "Yes" && (
+                    <div>
+                      <label className="text-[10px] text-muted-foreground mb-1 block">Police OB/Abstract number (if you have it)</label>
+                      <Input value={remainingDetails.police_ob_number} onChange={(e) => setRemainingDetails((r) => ({ ...r, police_ob_number: e.target.value }))} />
+                    </div>
+                  )}
+
+                  {remainingDetails.witnesses_present == null && (
+                    <div>
+                      <p className="text-xs font-bold mb-1.5">Were there any witnesses?</p>
+                      <div className="flex gap-2">
+                        <Button size="sm" variant={remainingDetails.witnesses_present === "Yes" ? "default" : "outline"} className="rounded-full font-bold" onClick={() => setRemainingDetails((r) => ({ ...r, witnesses_present: "Yes" }))}>Yes</Button>
+                        <Button size="sm" variant="outline" className="rounded-full font-bold" onClick={() => setRemainingDetails((r) => ({ ...r, witnesses_present: "No" }))}>No</Button>
+                      </div>
+                    </div>
+                  )}
+                  {remainingDetails.witnesses_present === "Yes" && (
+                    <div>
+                      <label className="text-[10px] text-muted-foreground mb-1 block">Witness name/phone (if available)</label>
+                      <Input value={remainingDetails.witness_details} onChange={(e) => setRemainingDetails((r) => ({ ...r, witness_details: e.target.value }))} />
+                    </div>
+                  )}
+
+                  {remainingDetails.injuries_reported == null && (
+                    <div>
+                      <p className="text-xs font-bold mb-1.5">Was anyone injured?</p>
+                      <div className="flex gap-2">
+                        <Button size="sm" variant={remainingDetails.injuries_reported === "Yes" ? "default" : "outline"} className="rounded-full font-bold" onClick={() => setRemainingDetails((r) => ({ ...r, injuries_reported: "Yes" }))}>Yes</Button>
+                        <Button size="sm" variant="outline" className="rounded-full font-bold" onClick={() => setRemainingDetails((r) => ({ ...r, injuries_reported: "No" }))}>No</Button>
+                      </div>
+                    </div>
+                  )}
+                  {remainingDetails.injuries_reported === "Yes" && (
+                    <div>
+                      <label className="text-[10px] text-muted-foreground mb-1 block">Briefly describe the injuries</label>
+                      <Input value={remainingDetails.injury_details} onChange={(e) => setRemainingDetails((r) => ({ ...r, injury_details: e.target.value }))} />
+                    </div>
+                  )}
+
+                  <Button
+                    className="w-full bg-primary font-bold py-6"
+                    disabled={remainingDetails.third_party_involved == null || remainingDetails.police_reported == null || remainingDetails.witnesses_present == null || remainingDetails.injuries_reported == null}
+                    onClick={submitRemainingDetails}
+                  >
+                    Continue
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {step === "ASK_FINAL_STEP" && (
               <div className="flex justify-start gap-3">
                 <Avatar className="size-8 bg-primary text-primary-foreground flex items-center justify-center"><span className="material-symbols-outlined text-sm">psychology</span></Avatar>
                 <div className="bg-card border rounded-2xl p-5 w-full max-w-[85%] shadow-lg">
+                  <label className="text-[10px] text-muted-foreground mb-1 block">Estimated cost (KES)</label>
+                  <Input
+                    type="number"
+                    className="mb-4"
+                    placeholder="e.g. 150000"
+                    value={finalCostInput}
+                    onChange={(e) => setFinalCostInput(e.target.value)}
+                  />
+
                   <label className="text-[10px] text-muted-foreground mb-1 block">
                     Damage photos {
                       analystMode
@@ -1299,39 +1029,14 @@ export default function ClaimChatbot({ analystMode = false }: { analystMode?: bo
 
                   <Button
                     className="w-full bg-primary font-bold py-6"
-                    disabled={(!analystMode && photos.length === 0 && !narrativeSuggestsNoPhotosNeeded(formDataRef.current.narrative)) || isTyping}
-                    onClick={() => handleFinalSubmit(photos)}
+                    disabled={(!analystMode && photos.length === 0 && !narrativeSuggestsNoPhotosNeeded(formDataRef.current.narrative)) || isTyping || !finalCostInput}
+                    onClick={() => {
+                      updateForm({ estimated_cost: finalCostInput });
+                      handleFinalSubmit(photos);
+                    }}
                   >
                     Submit Claim
                   </Button>
-                </div>
-              </div>
-            )}
-
-            {step === "ASK_POLICE_ABSTRACT_UPLOAD" && (
-              <div className="flex justify-start gap-3">
-                <Avatar className="size-8 bg-primary text-primary-foreground flex items-center justify-center"><span className="material-symbols-outlined text-sm">psychology</span></Avatar>
-                <div className="bg-card border rounded-2xl p-5 w-full max-w-[85%] shadow-lg">
-                  <Input
-                    type="file"
-                    accept="image/*"
-                    className="mb-3"
-                    disabled={uploadingAbstract}
-                    onChange={(e) => setPoliceAbstract(e.target.files?.[0] || null)}
-                  />
-                  {policeAbstract && <p className="text-[10px] text-emerald-600 mb-3"> {policeAbstract.name}</p>}
-                  <div className="flex gap-2">
-                    <Button
-                      className="flex-1 bg-primary font-bold"
-                      disabled={!policeAbstract || uploadingAbstract}
-                      onClick={handlePoliceAbstractUpload}
-                    >
-                      Upload & Continue
-                    </Button>
-                    <Button variant="outline" disabled={uploadingAbstract} onClick={skipPoliceAbstractUpload}>
-                      I don't have a photo
-                    </Button>
-                  </div>
                 </div>
               </div>
             )}
@@ -1400,7 +1105,7 @@ export default function ClaimChatbot({ analystMode = false }: { analystMode?: bo
             {speech.error && !speech.listening && !speech.transcribing && (
               <p className="text-xs text-destructive font-medium mb-1.5">{speech.error}</p>
             )}
-            {step === "ASK_LOCATION" && inputValue.trim().length >= 3 && (() => {
+            {step === "ASK_LOCATION_DATE_FALLBACK" && inputValue.trim().length >= 3 && (() => {
               const suggestions = findSimilarRoads(inputValue);
               if (suggestions.length === 0) return null;
               return (
@@ -1425,7 +1130,7 @@ export default function ClaimChatbot({ analystMode = false }: { analystMode?: bo
             })()}
             <div className="flex gap-3 items-end">
               {(() => {
-                const inputDisabled = ["ASK_TYPE", "ASK_DATE", "ASK_DRIVER", "ASK_PHOTOS", "ASK_POLICE_ABSTRACT_UPLOAD", "MEMBER_SEARCH", "FINISHED", "PROCESSING", "FINALIZING"].includes(step);
+                const inputDisabled = ["ASK_TYPE", "ASK_REMAINING_DETAILS", "ASK_FINAL_STEP", "MEMBER_SEARCH", "FINISHED", "PROCESSING", "FINALIZING"].includes(step);
                 return (
                   <>
                     <Textarea

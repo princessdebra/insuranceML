@@ -655,7 +655,7 @@ class PipelineBridge:
         v1_stated_speed_kmh: float = 0.0,
         v2_stated_speed_kmh: float = 0.0,
         crush_depth_mm: float = 0.0,
-        approach_angle_deg: float = 0.0,
+        approach_angle_deg: Optional[float] = None,
         impact_zone_v1: str = "",
         location_text: str = "",
         latitude: float = 0.0,
@@ -760,7 +760,18 @@ class PipelineBridge:
             physics_input.impact_zone_v1 = zone_v1
             physics_input.impact_zone_v2 = zone_v2
 
-        if approach_angle_deg > 0:
+        # `is not None`, not `> 0` -- a direct rear-end's correct angle is
+        # genuinely 0°, which `> 0` can never satisfy. The old check silently
+        # discarded every correctly-resolved 0° angle (the single most common
+        # collision geometry) in favour of the cruder narrative-keyword
+        # fallback below, on every claim where the caller had actually
+        # determined -- from the narrative LLM extraction or CV-detected
+        # photo damage -- that this was a rear-end. Confirmed live: a claim
+        # whose narrative explicitly said "I rear-ended the matatu in front
+        # of me" correctly extracted approach_angle_deg=0 upstream, but this
+        # check threw it away and the animation still rendered as a 180°
+        # head-on every time.
+        if approach_angle_deg is not None:
             physics_input.approach_angle_deg = approach_angle_deg
         else:
             angle, angle_conf = infer_approach_angle(narrative)

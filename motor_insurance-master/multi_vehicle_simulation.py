@@ -1,5 +1,8 @@
+import math
 import numpy as np
 import json
+
+from impact_dynamics import reconstruct_offset_impact
 
 
 class ConfigurableMultiVehicleEngine:
@@ -101,6 +104,13 @@ class ConfigurableMultiVehicleEngine:
         # claim with no better data reproduces the old default exactly.
         approach_angle_deg = payload.get("approach_angle_deg", 90.0)
         impact_side = payload.get("impact_side", "right")
+
+        dyn = payload.get("dynamics")
+        if dyn and approach_angle_deg <= 45.0:
+            return self._dynamics_timeline(
+                payload, dyn, mu, m1, m2, v1_pre_impact_mps * 3.6, v2_pre_impact_mps * 3.6,
+                delta_v1, delta_v2, pre_crash_duration_seconds,
+            )
         v1_dir = np.array([0.0, 1.0])
         phi = np.radians(approach_angle_deg) * (-1.0 if impact_side == "left" else 1.0)
         cos_phi, sin_phi = np.cos(phi), np.sin(phi)
@@ -204,4 +214,92 @@ class ConfigurableMultiVehicleEngine:
             },
             "v1_insured_telemetry":    v1_timeline,
             "v2_third_party_telemetry": v2_timeline,
+        }
+
+    # ------------------------------------------------------------------
+    def _dynamics_timeline(self, payload, dyn, mu, m1, m2, v1_kmh, v2_kmh, delta_v1, delta_v2, pre_s):
+        """Rear-end / same-direction collision with real contact geometry: the striking vehicle
+        can turn about the corner it catches, so the animation ends where the vehicles would
+        actually come to rest (see impact_dynamics.py)."""
+        d1, d2 = dyn["striker"], dyn["struck"]
+        striker = {"mass": m1, "length": d1["length"], "width": d1["width"]}
+        struck = {"mass": m2, "length": d2["length"], "width": d2["width"], "speed_kmh": v2_kmh}
+        out = reconstruct_offset_impact(
+            striker, struck, mu, v1_kmh,
+            striker_corner=dyn.get("striker_corner"), struck_corner=dyn.get("struck_corner"),
+            target_yaw_deg=dyn.get("target_relative_yaw_deg"), speed_cap_kmh=dyn.get("speed_cap_kmh"),
+        )
+        fit, fr, st = out["fit"], out["frames"], out["start"]
+        sp = fit["speed_kmh"] / 3.6
+        g = self.g
+        theta_imp = st["v1"][2]
+        brake_a = 0.35 * mu * g
+        brake_win = 1.2
+
+        def speed_at(tau):          # tau = seconds before impact
+            return sp + brake_a * min(tau, brake_win)
+
+        def v1_state(tau):
+            """Back-integrates the approach: the car travels along its heading, which swings from
+            straight ahead (90 deg) to the impact heading over the last second."""
+            x, y = st["v1"][0], st["v1"][1]
+            steps = max(1, int(tau / 0.01))
+            h = tau / steps
+            for i in range(steps):
+                s_tau = i * h
+                k = min(1.0, s_tau / 1.0)
+                k = k * k * (3 - 2 * k)
+                th = theta_imp + (math.pi / 2 - theta_imp) * k
+                v = speed_at(s_tau)
+                x -= v * math.cos(th) * h
+                y -= v * math.sin(th) * h
+            k = min(1.0, tau / 1.0); k = k * k * (3 - 2 * k)
+            return x, y, theta_imp + (math.pi / 2 - theta_imp) * k, speed_at(tau)
+
+        def v2_state(tau):
+            return st["v2"][0], st["v2"][1] - (v2_kmh / 3.6) * tau, math.pi / 2, v2_kmh / 3.6
+
+        times_pre = []
+        t = -float(pre_s)
+        while t < -1.0:
+            times_pre.append(round(t, 2)); t += 0.5
+        t = -1.0
+        while t < -1e-9:
+            times_pre.append(round(t, 2)); t = round(t + 0.05, 2)
+
+        v1_tl, v2_tl = [], []
+        for t in times_pre:
+            tau = -t
+            for tl, fn in ((v1_tl, v1_state), (v2_tl, v2_state)):
+                x, y, th, v = fn(tau)
+                tl.append({"time_sec": t, "position": [round(x, 3), round(y, 3), 0.0], "velocity_kmh": round(v * 3.6, 1),
+                           "is_colliding": False, "heading_deg": round(math.degrees(th), 2)})
+        for name, tl in (("v1", v1_tl), ("v2", v2_tl)):
+            for f in fr[name]:
+                tl.append({"time_sec": round(f["t"], 2), "position": [round(f["x"], 3), round(f["y"], 3), 0.0],
+                           "velocity_kmh": round(f["speed"] * 3.6, 1), "is_colliding": f["t"] == 0.0,
+                           "heading_deg": round(math.degrees(f["theta"]), 2)})
+        # hold the rest pose briefly so the end of the clip is readable
+        for tl in (v1_tl, v2_tl):
+            last = dict(tl[-1])
+            for k in range(1, 11):
+                hold = dict(last); hold["time_sec"] = round(last["time_sec"] + 0.1 * k, 2); hold["velocity_kmh"] = 0.0; hold["is_colliding"] = False
+                tl.append(hold)
+
+        return {
+            "claim_id": payload.get("claim_id", ""),
+            "simulation_metadata": {
+                "configured_pre_crash_seconds": pre_s,
+                "configured_post_crash_seconds": round(v1_tl[-1]["time_sec"], 2),
+                "total_frames_generated": len(v1_tl),
+                "v1_pre_impact_speed_kmh": round(fit["speed_kmh"], 1),
+                "v2_pre_impact_speed_kmh": round(v2_kmh, 1),
+                "delta_v1_kmh": round(float(delta_v1) * 3.6, 1),
+                "delta_v2_kmh": round(float(delta_v2) * 3.6, 1),
+                "friction_mu": round(fit["mu_road"], 2),
+                "impact_model": "rigid_body_offset_v1",
+                "pose_fit": {**fit, "evidence": dyn.get("evidence") or []},
+            },
+            "v1_insured_telemetry": v1_tl,
+            "v2_third_party_telemetry": v2_tl,
         }

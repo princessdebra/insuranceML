@@ -102,7 +102,7 @@ function Overview() {
         <Kpi icon="calendar_month" label="Expected next 12 months" value={kes(r.expected_payout_total["12"], { compact: true })} />
       </div>
       <Card title="Paid this month and expected payout" icon="table_chart">
-        <div className="overflow-x-auto"><table className="w-full text-xs">
+        <div className="overflow-x-auto"><table className="w-full text-xs whitespace-nowrap">
           <thead><tr className="text-left text-[10px] uppercase tracking-wider text-muted-foreground"><th className="py-2">Coverage</th><th className="text-right">Paid this month</th><th className="text-right">Outstanding</th><th className="text-right">Next 1m</th><th className="text-right">3m</th><th className="text-right">6m</th><th className="text-right">12m</th><th className="pl-4">Pattern</th></tr></thead>
           <tbody className="divide-y divide-border">
             {COVERAGES.map((c) => (

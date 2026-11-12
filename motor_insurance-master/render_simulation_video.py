@@ -35,6 +35,17 @@ def _draw_vehicle(ax, cx, cy, angle_rad, width, height, color, label, alpha=1.0)
     return rect
 
 
+def _draw_carriageway(ax, half_extent):
+    """Straight multi-lane road running up the page, for same-direction collisions."""
+    e = half_extent
+    ax.axhspan(-e * 4, e * 4, color=GRASS_COLOR, zorder=0)
+    ax.axvspan(-7.0, 7.0, color=LANE_COLOR, zorder=1)
+    ax.axvline(-7.0, color='white', linewidth=1.4, zorder=2)
+    ax.axvline(7.0, color='white', linewidth=1.4, zorder=2)
+    for x in (-3.5, 3.5):
+        ax.axvline(x, color='white', linewidth=1.0, linestyle=(0, (6, 8)), zorder=2)
+
+
 def _draw_junction(ax, half_extent):
     """
     The physics timeline this renders (ConfigurableMultiVehicleEngine) always
@@ -114,8 +125,17 @@ def render_collision_video(
     t1, x1, y1, v1v = _build_telemetry_arrays(v1_telemetry)
     t2, x2, y2, v2v = _build_telemetry_arrays(v2_telemetry)
 
+    # Rigid-body timelines (impact_dynamics.py) carry each body's heading per frame, because an offset
+    # hit turns the vehicles; older timelines are straight-line slides on a fixed junction.
+    rigid = (timeline_output.get("simulation_metadata") or {}).get("impact_model") == "rigid_body_offset_v1"
+    if rigid:
+        h1 = np.unwrap(np.radians([f.get("heading_deg", 90.0) for f in v1_telemetry]))
+        h2 = np.unwrap(np.radians([f.get("heading_deg", 90.0) for f in v2_telemetry]))
+
     t_start = float(min(t1[0], t2[0]))
     t_end   = float(max(t1[-1], t2[-1]))
+    if rigid:
+        t_start = max(t_start, -2.5)   # the last couple of seconds before impact is what matters
     real_duration_s = max(t_end - t_start, 0.5)
     total_frames = max(int(fps * real_duration_s), fps)  # never less than 1s of video
 
@@ -126,6 +146,8 @@ def render_collision_video(
         float(np.max(np.abs(np.concatenate([x1, x2, y1, y2])))) * 1.15,
         15.0,
     )
+    if rigid:
+        half_extent = 13.0
 
     # Real vehicle footprints when available (from vehicle_registry.py via
     # service.py), falling back to reasonable saloon-car defaults.
@@ -155,7 +177,7 @@ def render_collision_video(
     skid_marks_v2 = []
 
     def update(frame_idx):
-        nonlocal drawn_patches, drawn_texts
+        nonlocal drawn_patches, drawn_texts, half_extent
         for p in drawn_patches:
             p.remove()
         for tx in drawn_texts:
@@ -169,22 +191,36 @@ def render_collision_video(
         v1x, v1y, v1_spd = _interp_state(t_sim, t1, x1, y1, v1v)
         v2x, v2y, v2_spd = _interp_state(t_sim, t2, x2, y2, v2v)
 
-        _draw_junction(ax, half_extent)
+        ox, oy = 0.0, 0.0
+        if rigid:
+            # Follow the pair: both vehicles stay in frame from the approach to where they come to rest.
+            mid_x, mid_y = (v1x + v2x) / 2, (v1y + v2y) / 2
+            span = max(abs(v1x - v2x), abs(v1y - v2y)) / 2 + 7.0
+            half_extent = max(13.0, span)
+            ax.set_xlim(mid_x - half_extent, mid_x + half_extent)
+            ax.set_ylim(mid_y - half_extent, mid_y + half_extent)
+            ox, oy = mid_x, mid_y
+            _draw_carriageway(ax, half_extent)
+        else:
+            _draw_junction(ax, half_extent)
 
         # V1 travels along Y, V2 travels along X (see _draw_junction docstring).
         # Heading derived from actual direction of travel in the real data,
         # not a hardcoded rotation.
         v1_heading = math.pi / 2 if (y1[-1] - y1[0]) >= 0 else -math.pi / 2
         v2_heading = math.pi if (x2[-1] - x2[0]) <= 0 else 0.0
+        if rigid:
+            v1_heading = float(np.interp(t_sim, t1, h1))
+            v2_heading = float(np.interp(t_sim, t2, h2))
 
         # Real skid marks: only once each vehicle's speed has measurably
         # dropped from its pre-impact peak (i.e. braking/post-impact
         # deceleration is actually happening in the real data).
         v1_peak = float(np.max(v1v))
         v2_peak = float(np.max(v2v))
-        if v1_peak > 1 and v1_spd < v1_peak * 0.92 and t_sim < 0.3:
+        if not rigid and v1_peak > 1 and v1_spd < v1_peak * 0.92 and t_sim < 0.3:
             skid_marks_v1.append((v1x + rng.uniform(-0.4, 0.4), v1y))
-        if v2_peak > 1 and v2_spd < v2_peak * 0.92 and t_sim < 0.3:
+        if not rigid and v2_peak > 1 and v2_spd < v2_peak * 0.92 and t_sim < 0.3:
             skid_marks_v2.append((v2x, v2y + rng.uniform(-0.4, 0.4)))
 
         for sx, sy in skid_marks_v1[-40:]:
@@ -206,16 +242,20 @@ def render_collision_video(
                                   alpha=flash * 0.35, zorder=5)
             ax.add_patch(fl)
             drawn_patches.append(fl)
-            txt = ax.text(0, half_extent * 0.5, 'IMPACT', ha='center', va='center',
+            txt = ax.text(ox, oy + half_extent * 0.5, 'IMPACT', ha='center', va='center',
                            fontsize=28, color=IMPACT_COLOR, fontweight='bold',
                            alpha=flash, zorder=6)
             drawn_texts.append(txt)
 
         crush = flash  # visual crumple synced to the same real impact window
-        v1w = v1_wid_m * 2.2 * (1 - crush * 0.15)
-        v1h = v1_len_m * 0.9
-        v2w = v2_len_m * 0.9
-        v2h = v2_wid_m * 2.2 * (1 - crush * 0.15)
+        if rigid:
+            # True footprints; the body's long axis lies along its heading.
+            v1w, v1h, v2w, v2h = v1_len_m, v1_wid_m, v2_len_m, v2_wid_m
+        else:
+            v1w = v1_wid_m * 2.2 * (1 - crush * 0.15)
+            v1h = v1_len_m * 0.9
+            v2w = v2_len_m * 0.9
+            v2h = v2_wid_m * 2.2 * (1 - crush * 0.15)
 
         _draw_vehicle(ax, v1x, v1y, v1_heading, v1w, v1h, V1_COLOR, v1_label)
         _draw_vehicle(ax, v2x, v2y, v2_heading, v2w, v2h, V2_COLOR, v2_label)
@@ -239,7 +279,7 @@ def render_collision_video(
             f"Phase: {phase}  |  t={t_sim:+.2f}s",
         ]
         for i, ln in enumerate(hud_lines):
-            t_ = ax.text(-half_extent * 0.97, half_extent * 0.93 - i * half_extent * 0.05,
+            t_ = ax.text(ox - half_extent * 0.97, oy + half_extent * 0.93 - i * half_extent * 0.05,
                          ln, fontsize=8.5, color='white', alpha=0.8,
                          fontfamily='monospace', zorder=9)
             drawn_texts.append(t_)
@@ -255,21 +295,21 @@ def render_collision_video(
         ]
         for i, ln in enumerate(summary):
             col = verdict_color if i == 2 else 'white'
-            t_ = ax.text(half_extent * 0.97, half_extent * 0.93 - i * half_extent * 0.05,
+            t_ = ax.text(ox + half_extent * 0.97, oy + half_extent * 0.93 - i * half_extent * 0.05,
                          ln, fontsize=6.5, color=col, ha='right', alpha=0.85,
                          fontfamily='monospace', zorder=9)
             drawn_texts.append(t_)
 
-        wm = ax.text(0, -half_extent * 0.97,
+        wm = ax.text(ox, oy - half_extent * 0.97,
                      f'Insurance Physics Reconstruction · {claim_id} · For investigative use only',
                      ha='center', fontsize=5, color='white', alpha=0.3, zorder=9)
         drawn_texts.append(wm)
 
         pb_w = half_extent * 1.94
-        pb_bg = mpatches.FancyBboxPatch((-half_extent * 0.97, -half_extent * 0.91), pb_w,
+        pb_bg = mpatches.FancyBboxPatch((ox - half_extent * 0.97, oy - half_extent * 0.91), pb_w,
                                          half_extent * 0.02, boxstyle="square,pad=0",
                                          facecolor='#333333', alpha=0.6, zorder=8)
-        pb_fill = mpatches.FancyBboxPatch((-half_extent * 0.97, -half_extent * 0.91), pb_w * prog,
+        pb_fill = mpatches.FancyBboxPatch((ox - half_extent * 0.97, oy - half_extent * 0.91), pb_w * prog,
                                            half_extent * 0.02, boxstyle="square,pad=0",
                                            facecolor='#185FA5', alpha=0.85, zorder=9)
         ax.add_patch(pb_bg)

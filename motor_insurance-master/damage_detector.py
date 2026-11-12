@@ -26,6 +26,11 @@ logger = logging.getLogger(__name__)
 
 MODEL_PATH = Path(__file__).parent / "cv" / "models" / "merged_v2_yolov8n_seg" / "best.pt"
 CONF_THRESHOLD = 0.25
+# Trained and previously served at the Ultralytics default imgsz=640. Small
+# damage (hairline cracks, headlamp fractures) gets downsampled away at that
+# resolution on typical phone-camera photos -- upscaling inference to 1280
+# is a standard, no-retraining way to recover small-object recall.
+INFER_IMGSZ = 1280
 
 _model = None
 
@@ -66,7 +71,7 @@ def detect_damage(image_data: bytes, conf_threshold: float = CONF_THRESHOLD) -> 
         model = _get_model()
         image = Image.open(io.BytesIO(image_data))
 
-        results = model.predict(source=image, conf=conf_threshold, verbose=False)
+        results = model.predict(source=image, conf=conf_threshold, imgsz=INFER_IMGSZ, verbose=False)
         r = results[0]
 
         detections = []

@@ -24,9 +24,10 @@ import io
 import json
 import logging
 import os
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 logger = logging.getLogger(__name__)
 
@@ -48,71 +49,8 @@ def _vision_generate(prompt: str, images: list, model: str = None, json_mode: bo
     from ollama_client import generate
     return generate(prompt, images=images, json_mode=json_mode, timeout=timeout)
 
-# Free-form "give me x1,y1,x2,y2 as fractions 0-1" coordinate regression is a
-# known weak spot for vision-LLMs -- a live claim showed a "Roof" damage zone
-# placed on the ground, nowhere near either vehicle, despite the model's part
-# and damage-type judgment itself being accurate. Picking one labeled cell out
-# of a small overlaid grid is a much easier, far better-grounded task for these
-# models than regressing raw floats, so the whole-photo scans below draw a
-# lettered/numbered grid onto the image before sending it, and ask the model to
-# name a cell (e.g. "C2") instead of trusting its own coordinate guess.
-_GRID_COLS = 6
-_GRID_ROWS = 4
-
-
-def _add_grid_overlay(image_data: bytes) -> bytes:
-    """Returns a copy of the image with a labeled grid drawn on top, for
-    grounding the model's spatial answers -- never used for anything shown
-    to a human, only as the model's input for zone-finding calls."""
-    image = Image.open(io.BytesIO(image_data)).convert("RGB")
-    draw = ImageDraw.Draw(image, "RGBA")
-    w, h = image.size
-    cell_w, cell_h = w / _GRID_COLS, h / _GRID_ROWS
-    line_width = max(1, round(min(w, h) * 0.0025))
-    for c in range(1, _GRID_COLS):
-        x = c * cell_w
-        draw.line([(x, 0), (x, h)], fill=(255, 255, 0, 160), width=line_width)
-    for r in range(1, _GRID_ROWS):
-        y = r * cell_h
-        draw.line([(0, y), (w, y)], fill=(255, 255, 0, 160), width=line_width)
-
-    font_size = max(16, round(min(cell_w, cell_h) * 0.20))
-    try:
-        font = ImageFont.truetype("DejaVuSans-Bold.ttf", font_size)
-    except Exception:
-        font = ImageFont.load_default()
-    for r in range(_GRID_ROWS):
-        for c in range(_GRID_COLS):
-            label = f"{chr(65 + c)}{r + 1}"
-            x, y = c * cell_w + 4, r * cell_h + 2
-            text_w = font_size * len(label) * 0.62
-            draw.rectangle([x - 2, y - 2, x + text_w, y + font_size + 4], fill=(0, 0, 0, 150))
-            draw.text((x, y), label, fill=(255, 255, 0, 255), font=font)
-
-    buf = io.BytesIO()
-    image.save(buf, format="JPEG", quality=90)
-    return buf.getvalue()
-
-
-def _grid_cell_bbox(cell: Optional[str]) -> Optional[List[float]]:
-    """Converts a reported grid cell name (e.g. "C2") back into a
-    normalized bbox covering that cell. Returns None for anything
-    unparseable so callers can fall back to the raw coordinate answer."""
-    if not cell or not isinstance(cell, str) or len(cell) < 2:
-        return None
-    col_letter, row_part = cell[0].upper(), cell[1:]
-    if not row_part.isdigit():
-        return None
-    col_idx = ord(col_letter) - ord("A")
-    row_idx = int(row_part) - 1
-    if not (0 <= col_idx < _GRID_COLS and 0 <= row_idx < _GRID_ROWS):
-        return None
-    x1, x2 = col_idx / _GRID_COLS, (col_idx + 1) / _GRID_COLS
-    y1, y2 = row_idx / _GRID_ROWS, (row_idx + 1) / _GRID_ROWS
-    return [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
-
 _VALID_PARTS = [
-    "Front Bumper", "Rear Bumper", "Bonnet/Hood", "Boot/Trunk", "Roof",
+    "Front Bumper", "Rear Bumper", "Bonnet/Hood", "Boot/Trunk", "Rear Door/Tailgate", "Roof",
     "Front Left Fender", "Front Right Fender", "Rear Left Fender", "Rear Right Fender",
     "Front Left Door", "Front Right Door", "Rear Left Door", "Rear Right Door",
     "Left Front Wing Mirror", "Right Front Wing Mirror",
@@ -122,12 +60,53 @@ _VALID_PARTS = [
     "Front Left Wheel", "Front Right Wheel", "Rear Left Wheel", "Rear Right Wheel",
 ]
 
-_PROMPT = f"""This is a zoomed-in crop of a damaged area on a car, taken from a wider accident photo.
+# Shared across every prompt that asks the model to pick a part from
+# _VALID_PARTS -- these three pairs are the ones that actually sit adjacent
+# to each other on a real car and get mixed up at the boundary (confirmed on
+# a live claim: front bumper/headlight damage labeled "Front Left Fender").
+# Kept as one shared string rather than duplicated per-prompt so a boundary
+# fix only needs to happen in one place.
+_PART_BOUNDARY_GUIDANCE = """These parts sit right next to each other and are commonly confused -- use these boundaries, not a
+guess, when damage straddles two of them:
+- Bumper vs fender: the bumper is the horizontal panel spanning the width of the car at the very
+  front/rear edge, below the headlamps/taillamps. The fender is the separate vertical/curved panel
+  above the wheel arch, behind (not part of) the bumper. Damage centred on the wheel arch curve is
+  fender, not bumper, even if it's close to the bumper's corner.
+- Bumper vs headlamp/taillamp vs grille: the headlamp/taillamp is the light unit itself (glass/
+  plastic lens). The grille is the slatted panel between the headlamps, above the bumper. If the
+  damage is mostly cracked/broken light housing, pick the headlamp/taillamp, not the bumper, even
+  if the bumper right below it is also dented.
+- If a corner impact plausibly damaged two adjacent parts at once (common in real collisions), pick
+  whichever one shows MORE damage -- more surface area affected or more clearly the primary hit.
+- Front bumper vs rear bumper: check which end of the vehicle you're looking at before naming a
+  bumper. The end next to the headlamps, bonnet/hood, and front grille is the FRONT bumper. The end
+  next to the taillamps and boot/trunk lid is the REAR bumper. A license/number plate mounted low on
+  this same end is visible on either end, so it alone does not tell you front vs rear -- use the
+  lamps and hood/boot context instead. Never default to "front bumper" just because it's the first
+  option in the list.
+- Boot/Trunk vs Rear Door/Tailgate: a saloon/sedan has a boot lid that opens upward above the rear
+  bumper. Vans, minibuses/matatus, SUVs, estates and pickups have a full-height rear door or tailgate
+  instead -- name that "Rear Door/Tailgate", not Boot/Trunk."""
 
-Identify the SPECIFIC vehicle part shown. Choose the closest match from this list:
+_PROMPT = f"""You are shown two images for the same vehicle insurance claim:
+1. The FULL accident photo, for context -- use this to work out which end of the vehicle you're
+   looking at (front vs rear -- check for headlamps vs taillamps, number plate style, the badge/
+   grille vs the tailgate) and which side (left vs right, from the vehicle's own perspective, not
+   the viewer's).
+2. A ZOOMED-IN crop of the specific damaged area, taken from that same photo -- this is what you're
+   actually identifying and describing.
+
+A tight crop alone often can't tell front from rear or left from right -- a dented bumper edge looks
+structurally similar on either end of the car. Always orient yourself using image 1 first, then use
+image 2 to pin down the specific part and describe the damage.
+
+Identify the SPECIFIC vehicle part shown in the crop. Choose the closest match from this list:
 {", ".join(_VALID_PARTS)}
 
-If you genuinely cannot tell (the crop is too blurry, dark, or shows no identifiable part), say so honestly rather than guessing.
+{_PART_BOUNDARY_GUIDANCE}
+
+If you genuinely cannot tell -- even after checking the full photo for orientation -- (the crop is
+too blurry, dark, or shows no identifiable part), say so honestly rather than guessing.
 
 Also briefly describe the visible damage in one short phrase (e.g. "crumpled and torn metal", "deep dent with paint loss", "spider-crack across the surface").
 
@@ -165,6 +144,8 @@ Look closely and decide: is there ACTUAL visible vehicle damage in this crop (a 
 
 If real damage is visible, identify the SPECIFIC part from this list:
 {", ".join(_VALID_PARTS)}
+
+{_PART_BOUNDARY_GUIDANCE}
 
 Respond with ONLY this JSON, no other text:
 {{"damage_visible": true/false, "part": "<part name from the list, or null>", "damage_description": "<short phrase, or null>"}}"""
@@ -225,49 +206,6 @@ def _action_for_damage_type(damage_type: str, severity: str = "moderate") -> str
     return "repair"
 
 
-# A "describe whatever you notice" prompt tends to under-report smaller or
-# less-central parts (a live test missed both headlights entirely on a
-# clearly front-damaged vehicle). Explicitly walking the model through a
-# checklist of commonly-damaged parts -- asking it to actively rule each
-# one in or out, rather than only report what spontaneously stands out --
-# is a known way to improve recall on exactly this kind of miss.
-_CHECKLIST_PARTS = [
-    "Front Bumper", "Rear Bumper", "Bonnet/Hood", "Boot/Trunk", "Roof",
-    "Left Headlamp", "Right Headlamp", "Left Taillamp", "Right Taillamp",
-    "Front Grille", "Windscreen", "Rear Windscreen",
-    "Front Left Fender", "Front Right Fender", "Rear Left Fender", "Rear Right Fender",
-    "Front Left Door", "Front Right Door", "Rear Left Door", "Rear Right Door",
-    "Left Front Wing Mirror", "Right Front Wing Mirror",
-]
-
-_SCAN_PROMPT = f"""You are inspecting a vehicle accident photo for an insurance claim. Systematically check the ENTIRE photo for damage -- do not just report the single most obvious area.
-
-Go through this checklist and actively decide, for EACH part, whether it shows visible damage or not. Small parts (headlamps, mirrors, grille) are easy to miss when only reporting what stands out first -- check them as deliberately as the large, obvious damage:
-{", ".join(_CHECKLIST_PARTS)}
-
-IMPORTANT: damage is not only visible cracking, denting, or scratching on a part that's still there. A part can also be damaged by being COMPLETELY MISSING, torn off, or knocked out -- e.g. a headlamp socket that's empty or dark where a headlamp should be, a bumper section that's torn away entirely, a mirror that's gone. If you expect a part to be present at its normal location and instead see an empty gap, a dark hollow socket, exposed wiring, or nothing at all where it should be, that IS damage -- report it with damage_type "missing" or "detached", not just damage you can see marks on.
-
-If more than one vehicle appears in the photo, identify which vehicle each piece of damage belongs to -- e.g. "red sedan", "silver SUV", "the car on the left". This matters: a claims admin reviewing this list needs to know which vehicle each finding is about, not just the part name.
-
-For each part that DOES show visible damage (including a part that's simply not there anymore), report:
-- part: the specific vehicle part, chosen from this list: {", ".join(_VALID_PARTS)}
-- vehicle: a short description of which vehicle this damage is on (e.g. "red sedan", "silver SUV") -- omit or use null only if there is genuinely just one vehicle in the photo
-- damage_type: one or two words (e.g. "dent", "crack", "scratch", "crumpled", "shattered", "torn", "missing", "detached")
-- severity: "minor", "moderate", or "severe"
-- confidence: your own confidence 0-100 that this damage is really there and correctly located
-- description: one short factual sentence
-- bbox_normalized: approximate bounding box of this damage as [x1, y1, x2, y2], each a fraction from 0.0 to 1.0 of the image width/height (0,0 = top-left corner, 1,1 = bottom-right corner)
-
-Only report damage you can actually see -- do not invent damage on a part just because it's on the checklist. If the vehicle(s) shown are small/distant in the photo, still do your best to identify what's visible; report fewer, lower-confidence zones rather than fabricating detail you can't see.
-
-This image has a semi-transparent yellow grid overlaid on it, with each cell labeled in its top-left corner (columns A-F left to right, rows 1-4 top to bottom -- e.g. the cell "C2" is the 3rd column, 2nd row). For each damaged part, look at where it actually sits on the grid and report grid_cell as the single cell letter+number containing the CENTER of that damage -- this is more important to get right than the bbox_normalized estimate, so use the grid lines to double-check yourself rather than guessing coordinates freehand.
-
-Respond with ONLY a JSON array (no other text), one object per damaged part, most-obvious-damage first, maximum 10 zones:
-[{{"part": "...", "vehicle": "...", "damage_type": "...", "severity": "...", "confidence": 0-100, "description": "...", "grid_cell": "C2", "bbox_normalized": [0.0, 0.0, 1.0, 1.0]}}]
-
-If no vehicle damage is visible at all, respond with an empty array: []"""
-
-
 _CLASSIFY_PROMPT = """Look at this photo, submitted as evidence for a motor insurance claim.
 
 Decide: is this photo actually useful for assessing VEHICLE DAMAGE -- i.e. does it show a vehicle closely or clearly enough that dents, scratches, cracks, or missing parts could plausibly be judged from it?
@@ -283,7 +221,7 @@ Respond with ONLY this JSON, no other text:
 async def classify_photo_purpose(image_data: bytes) -> bool:
     """
     Gate before the (expensive, and prone to overconfident false positives
-    on non-damage photos -- see scan_all_damage_zones docstring) whole-photo
+    on non-damage photos) per-vehicle
     damage scan below. A live claim included a wide parking-lot photo
     submitted purely to show the member's location (corroborating their
     narrative), and the damage-scan prompt -- which is never given the
@@ -347,223 +285,486 @@ async def describe_location_context(image_data: bytes) -> Optional[str]:
         return None
 
 
-# The full checklist scan above asks the model to reason over ~22 parts,
-# the whole scene, AND strict JSON formatting in a single call -- a live
-# diagnostic proved the model DOES correctly perceive small/destroyed parts
-# (both headlights on a car, described in exact plain-English detail) when
-# asked a single narrow question about just that region, but the same
-# model omitted them entirely from the big checklist scan. That's a
-# salience/attention-budget failure of the combined call, not a vision
-# capability gap -- so rather than keep tweaking the big prompt, this runs
-# a second, cheap, narrowly-scoped follow-up call dedicated to exactly the
-# small parts most likely to get crowded out (headlamps, taillamps,
-# mirrors, grille), mirroring the free-text style that was proven to work.
-_SMALL_PARTS = ["Left Headlamp", "Right Headlamp", "Left Taillamp", "Right Taillamp", "Front Grille", "Left Front Wing Mirror", "Right Front Wing Mirror"]
+# ── Per-vehicle crop pipeline ────────────────────────────────────────────────
+# On a wide accident scene (a live claim: 1024x559, two vehicles) a single
+# whole-photo scan found 0 of 6 real damaged parts and put the one it did
+# report on the wrong vehicle. Cropping each vehicle out and upscaling it
+# found all 6. The crop scan over-reports (intact windscreens read as cracked
+# from reflections), and a follow-up yes/no verification call with the same
+# model could not separate real from false findings (9/14 and 8/14 on a
+# labelled set, depending only on how the question leaned) -- so findings are
+# instead marked confirmed only when the trained YOLO damage detector found
+# compatible damage in the same place, and everything else is flagged for the
+# assessor.
+VEHICLE_CROP_PADDING = 0.08
+VEHICLE_MIN_LONG_SIDE = 1024
 
-_SMALL_PARTS_PROMPT = f"""Look closely at every vehicle in this accident photo, one at a time. For EACH vehicle, focus specifically on these small parts: {", ".join(_SMALL_PARTS)}.
+_POSITION_ROWS = {"top": (0.0, 0.4), "middle": (0.3, 0.7), "bottom": (0.6, 1.0)}
+_POSITION_COLS = {"left": (0.0, 0.4), "center": (0.3, 0.7), "right": (0.6, 1.0)}
 
-For each of these small parts, decide: is it present and undamaged, damaged but still there (cracked/broken/hanging), or completely missing/knocked out (an empty socket, dark hollow gap, exposed wiring, or nothing where it should be)? A part that is simply gone is just as much damage as one that's visibly cracked.
+# The scan names "which end faces the camera" reliably but still labels parts
+# on a rear view with front names (a matatu's shattered rear windscreen came
+# back as "Windscreen", its crushed rear quarter as "Front Left Fender").
+# Doors are left alone -- they sit mid-vehicle and are visible from either end.
+_FRONT_TO_REAR = {
+    "Front Bumper": "Rear Bumper", "Bonnet/Hood": "Boot/Trunk", "Windscreen": "Rear Windscreen",
+    "Left Headlamp": "Left Taillamp", "Right Headlamp": "Right Taillamp",
+    "Front Left Fender": "Rear Left Fender", "Front Right Fender": "Rear Right Fender",
+    "Front Left Wheel": "Rear Left Wheel", "Front Right Wheel": "Rear Right Wheel",
+}
+_REAR_TO_FRONT = {v: k for k, v in _FRONT_TO_REAR.items()}
 
-Only report parts that show damage or are missing -- skip parts that look intact. For each damaged/missing one, report:
-- part: one of {", ".join(_SMALL_PARTS)}
-- vehicle: brief description of which vehicle (e.g. "red car", "silver SUV")
-- damage_type: one or two words, use "missing" or "detached" if it's simply not there
-- severity: "minor", "moderate", or "severe" (missing/destroyed parts are always "severe")
-- confidence: 0-100
-- description: one short factual sentence describing exactly what you see (or don't see) in that spot
-- grid_cell: this image has a semi-transparent yellow grid overlaid, labeled in each cell's top-left corner (columns A-F left to right, rows 1-4 top to bottom -- e.g. "C2" is 3rd column, 2nd row). Report the single cell containing the CENTER of this part -- use the grid lines to check yourself rather than guessing.
-- bbox_normalized: approximate bounding box [x1, y1, x2, y2] as fractions 0.0-1.0 of image width/height
+_GLASS_PARTS = {"Windscreen", "Rear Windscreen", "Left Window", "Right Window"}
+_LAMP_PARTS = {"Left Headlamp", "Right Headlamp", "Left Taillamp", "Right Taillamp"}
+_DETECTOR_CLASS_PARTS = {
+    # The detector's glass sub-classes are unreliable (a matatu's cracked
+    # rear windscreen came back "glass-crack-window"), so any glass crack on
+    # a vehicle backs any of its glass parts.
+    "glass-crack-generic": _GLASS_PARTS,
+    "glass-crack-windscreen-front": _GLASS_PARTS,
+    "glass-crack-windscreen-rear": _GLASS_PARTS,
+    "glass-crack-window": _GLASS_PARTS,
+    "lamp-damage-generic": _LAMP_PARTS,
+    "signlight-damage": _LAMP_PARTS,
+    "headlight-damage": {"Left Headlamp", "Right Headlamp"},
+    "taillight-damage": {"Left Taillamp", "Right Taillamp"},
+    "side-mirror-crack": {"Left Front Wing Mirror", "Right Front Wing Mirror"},
+    "flat-tire": {p for p in _VALID_PARTS if "Wheel" in p},
+    "bumper-dent-front": {"Front Bumper"},
+    "bumper-dent-rear": {"Rear Bumper"},
+    "hood-bonnet-dent": {"Bonnet/Hood"},
+    "trunk-damage": {"Boot/Trunk", "Rear Door/Tailgate"},
+    "door-dent": {p for p in _VALID_PARTS if "Door" in p},
+    "fender-dent": {p for p in _VALID_PARTS if "Fender" in p},
+    "roof-dent": {"Roof"},
+    "pillar-dent": {"Left Pillar", "Right Pillar"},
+    "runningboard-dent": {"Left Running Board", "Right Running Board"},
+}
 
-Respond with ONLY a JSON array (no other text), maximum 6 entries:
-[{{"part": "...", "vehicle": "...", "damage_type": "...", "severity": "...", "confidence": 0-100, "description": "...", "grid_cell": "C2", "bbox_normalized": [0.0, 0.0, 1.0, 1.0]}}]
+_VEHICLE_SCAN_PROMPT = f"""This is a zoomed-in crop of ONE vehicle from a road accident photo. Other vehicles may be partly visible at the edges -- ignore them and describe only the main vehicle in the centre.
 
-If all these small parts look intact on every vehicle, respond with an empty array: []"""
+1. Describe the vehicle briefly (colour, make if recognisable, type), e.g. "silver Toyota estate", "yellow matatu minibus".
+2. Say which end of it faces the camera: "front", "rear", or "side".
+3. Read its number plate exactly as printed, if readable. Use null if no plate is visible or you cannot read every character.
+4. List every part that shows ANY sign of damage -- cracks or spiderweb patterns in glass, crumpled or dented metal, broken or missing lamp lenses, hanging or detached pieces. Glass normally shows reflections of sky, trees and buildings; reflections are not cracks. Left/right means the VEHICLE'S OWN left/right, not the image's.
+
+For each damaged part give:
+- part: one of {", ".join(_VALID_PARTS)}
+- damage_type: one or two words (dent, crack, shattered, crumpled, scratch, broken, missing, detached)
+- severity: "minor", "moderate" or "severe"
+- position: where the damage sits in this image, as "<top|middle|bottom>-<left|center|right>"
+- description: one short factual sentence
+
+{_PART_BOUNDARY_GUIDANCE}
+
+Respond with JSON only:
+{{"vehicle": "...", "facing": "front" | "rear" | "side", "plate": "..." or null, "damaged_parts": [{{"part": "...", "damage_type": "...", "severity": "...", "position": "middle-left", "description": "..."}}]}}"""
+
+def _crop_vehicle(image: Image.Image, bbox: List[float]) -> Tuple[bytes, List[float]]:
+    x1, y1, x2, y2 = bbox
+    pad_x, pad_y = (x2 - x1) * VEHICLE_CROP_PADDING, (y2 - y1) * VEHICLE_CROP_PADDING
+    box = [max(0.0, x1 - pad_x), max(0.0, y1 - pad_y), min(float(image.width), x2 + pad_x), min(float(image.height), y2 + pad_y)]
+    crop = image.crop(tuple(int(round(v)) for v in box))
+    scale = VEHICLE_MIN_LONG_SIDE / max(crop.size)
+    if scale > 1:
+        crop = crop.resize((round(crop.width * scale), round(crop.height * scale)), Image.LANCZOS)
+    buf = io.BytesIO()
+    crop.save(buf, "JPEG", quality=95)
+    return buf.getvalue(), box
 
 
-async def _scan_small_parts_followup(image_data: bytes) -> List[Dict[str, Any]]:
-    """Narrow second pass dedicated to headlamps/taillamps/mirrors/grille --
-    see the comment above _SMALL_PARTS for why this exists as a separate
-    call rather than folded into the main checklist prompt."""
+def _position_to_bbox(position: Any, crop_box: List[float], image_w: int, image_h: int) -> List[float]:
+    """Maps a coarse "middle-left" answer inside a vehicle crop back to a
+    normalized box on the full photo; the whole vehicle box if unparseable."""
+    cx1, cy1, cx2, cy2 = crop_box
+    rows, cols = (0.0, 1.0), (0.0, 1.0)
+    if isinstance(position, str) and "-" in position:
+        row, col = position.lower().split("-", 1)
+        rows = _POSITION_ROWS.get(row.strip(), rows)
+        cols = _POSITION_COLS.get(col.strip(), cols)
+    cw, ch = cx2 - cx1, cy2 - cy1
+    return [
+        round((cx1 + cols[0] * cw) / image_w, 4), round((cy1 + rows[0] * ch) / image_h, 4),
+        round((cx1 + cols[1] * cw) / image_w, 4), round((cy1 + rows[1] * ch) / image_h, 4),
+    ]
+
+
+def _clean_plate(plate: Any) -> Optional[str]:
+    if not isinstance(plate, str):
+        return None
+    text = " ".join(plate.upper().split())
+    compact = text.replace(" ", "")
+    if not (4 <= len(compact) <= 10 and compact.isalnum()):
+        return None
+    if not any(ch.isdigit() for ch in compact) or not any(ch.isalpha() for ch in compact):
+        return None
+    return text
+
+
+def _align_part_with_facing(part: str, facing: str) -> Optional[str]:
+    if facing == "rear":
+        return None if part == "Front Grille" else _FRONT_TO_REAR.get(part, part)
+    if facing == "front":
+        return _REAR_TO_FRONT.get(part, part)
+    return part
+
+
+def _assign_detections_to_vehicles(detections: List[Dict[str, Any]], boxes: List[List[float]]) -> Dict[int, List[Dict[str, Any]]]:
+    """Each YOLO detection goes to the vehicle box containing its centre --
+    the smallest such box when vehicles overlap, since that one is the more
+    specific match."""
+    assigned: Dict[int, List[Dict[str, Any]]] = {i: [] for i in range(len(boxes))}
+    for d in detections:
+        b = d.get("bbox")
+        if not b:
+            continue
+        cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        containing = [i for i, bx in enumerate(boxes) if bx[0] <= cx <= bx[2] and bx[1] <= cy <= bx[3]]
+        if containing:
+            best = min(containing, key=lambda i: (boxes[i][2] - boxes[i][0]) * (boxes[i][3] - boxes[i][1]))
+            assigned[best].append(d)
+    return assigned
+
+
+def _find_detector_support(
+    part: str, zone_bbox_norm: List[float], vehicle_detections: List[Dict[str, Any]], image_w: int, image_h: int,
+) -> Optional[Dict[str, Any]]:
+    """A detection on the same vehicle whose class names this part (glass
+    crack -> windscreen, bumper-dent-rear -> rear bumper, ...) backs it
+    regardless of position -- the scan's coarse positions are too rough to
+    require overlap. Part-agnostic classes (scratches, deformation...) only
+    back a body panel they actually overlap."""
+    for d in vehicle_detections:
+        parts = _DETECTOR_CLASS_PARTS.get(d.get("class", ""))
+        if parts is not None and part in parts:
+            return d
+    if part in _GLASS_PARTS or part in _LAMP_PARTS:
+        return None
+    zx1, zy1 = zone_bbox_norm[0] * image_w, zone_bbox_norm[1] * image_h
+    zx2, zy2 = zone_bbox_norm[2] * image_w, zone_bbox_norm[3] * image_h
+    for d in vehicle_detections:
+        if d.get("class", "") in _DETECTOR_CLASS_PARTS:
+            continue
+        b = d["bbox"]
+        if min(zx2, b[2]) > max(zx1, b[0]) and min(zy2, b[3]) > max(zy1, b[1]):
+            return d
+    return None
+
+
+def _rename_part_in_text(text: str, old: str, new: str) -> str:
+    """Rewrites a part name inside model-written text after the part was
+    renamed, so a "Rear Bumper" finding doesn't describe "the front bumper"."""
+    if not text or old == new:
+        return text
+    if old.lower() in new.lower():  # e.g. Windscreen -> Rear Windscreen: don't touch an existing "rear windscreen"
+        pattern = r"(?<!rear )\b" + re.escape(old) + r"\b"
+    else:
+        pattern = r"\b" + re.escape(old) + r"\b"
+    return re.sub(pattern, lambda m: new if m.group(0)[0].isupper() else new.lower(), text, flags=re.IGNORECASE)
+
+
+def align_detection_components(detections: List[Dict[str, Any]], vehicles: List[Dict[str, Any]], image_w: int, image_h: int) -> None:
+    """Applies the same front/rear correction to the YOLO detection rows'
+    part names (named by a crop-only call that can't see which way the vehicle
+    faces -- a matatu's rear panel came back "Front Left Fender"), and tags
+    each row with the vehicle it sits on."""
+    boxes = [[v["bbox_normalized"][0] * image_w, v["bbox_normalized"][1] * image_h,
+              v["bbox_normalized"][2] * image_w, v["bbox_normalized"][3] * image_h] for v in vehicles]
+    for i, dets in _assign_detections_to_vehicles(detections, boxes).items():
+        for d in dets:
+            d["vehicle_index"] = vehicles[i]["index"]
+            old = d.get("component")
+            if old in _VALID_PARTS:
+                aligned = _align_part_with_facing(old, vehicles[i]["facing"])
+                if aligned:
+                    d["component"] = aligned
+                    d["reason"] = _rename_part_in_text(d.get("reason", ""), old, aligned)
+
+
+# The summary is assembled from the findings rather than written freely by an
+# LLM: a free-text summary given the claimant's narrative copied damage from
+# the narrative into the photo summary, and invented phrasing like
+# "front-ending". Only the narrative cross-check needs a model.
+_FRONT_END_PARTS = {"Front Bumper", "Bonnet/Hood", "Windscreen", "Front Grille", "Left Headlamp", "Right Headlamp",
+                    "Front Left Fender", "Front Right Fender"}
+_REAR_END_PARTS = {"Rear Bumper", "Boot/Trunk", "Rear Door/Tailgate", "Rear Windscreen", "Left Taillamp", "Right Taillamp",
+                   "Rear Left Fender", "Rear Right Fender"}
+
+_NARRATIVE_CHECK_PROMPT = """An insurance claim photo was analysed automatically. What the photo shows:
+{evidence}
+
+The claimant's own account of the incident:
+"{narrative}"
+
+Does the photo agree with the claimant's account of HOW the incident happened -- the number of vehicles involved and which ends or sides were hit? Ignore details the photo cannot show (speed, weather, who was at fault, injuries, costs).
+The account may describe damage to the claimant's own vehicle AND to a third party's vehicle. First work out which vehicle in the photo is which party (use number plates where given), then compare each vehicle's visible damage with the damage the account gives for THAT party.
+A single photo often shows only one of the vehicles, or only part of the damage -- that alone is NOT inconsistent. Answer "inconsistent" only when what IS visible contradicts the account (e.g. the account says no other vehicle was involved but the photo shows two vehicles in contact, or the account says the car was hit from behind but the visible damage is only on its front). Otherwise answer "consistent" if the visible damage fits the account, or "unclear".
+Respond with JSON only: {{"verdict": "consistent" | "inconsistent" | "unclear", "reason": "one short clause, under 20 words"}}"""
+
+
+def _vehicle_name(v: Dict[str, Any]) -> str:
+    plate = f" ({v['plate']})" if v.get("plate") else ""
+    return f"the {v['description']}{plate}"
+
+
+def _contact_sentence(damaged: List[Dict[str, Any]], parts_by_vehicle: Dict[int, set]) -> Optional[str]:
+    if len(damaged) != 2:
+        return None
+    hit_end = {}
+    for v in damaged:
+        parts = parts_by_vehicle[v["index"]]
+        if v["facing"] == "front" and parts & _FRONT_END_PARTS:
+            hit_end[v["index"]] = "front"
+        elif v["facing"] == "rear" and parts & _REAR_END_PARTS:
+            hit_end[v["index"]] = "rear"
+    a, b = damaged
+    ends = (hit_end.get(a["index"]), hit_end.get(b["index"]))
+    if ends == ("front", "rear"):
+        return f"The damage is consistent with {_vehicle_name(a)} rear-ending {_vehicle_name(b)}."
+    if ends == ("rear", "front"):
+        return f"The damage is consistent with {_vehicle_name(b)} rear-ending {_vehicle_name(a)}."
+    if ends == ("front", "front"):
+        return f"The damage is consistent with a head-on collision between {_vehicle_name(a)} and {_vehicle_name(b)}."
+    return None
+
+
+def _parts_sentence(v: Dict[str, Any], vehicle_zones: List[Dict[str, Any]]) -> str:
+    confirmed = [z["part"].lower() for z in vehicle_zones if z["corroborated_by_detector"]]
+    possible = [z["part"].lower() for z in vehicle_zones if not z["corroborated_by_detector"]]
+    name = _vehicle_name(v)
+    name = name[0].upper() + name[1:]
+    join = lambda xs: xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " and " + xs[-1]
+    if confirmed and possible:
+        return f"{name} has a damaged {join(confirmed)}, and possible damage to the {join(possible)}."
+    if confirmed:
+        return f"{name} has a damaged {join(confirmed)}."
+    return f"{name} has possible damage to the {join(possible)}."
+
+
+async def _narrative_check(evidence: str, narrative: str) -> Optional[str]:
     try:
-        grid_image = _add_grid_overlay(image_data)
-        response_text = await asyncio.to_thread(
-            _vision_generate, _SMALL_PARTS_PROMPT, [grid_image], VISION_MODEL, True, 60,
+        from xeai_gateway_client import generate_json
+        result = await asyncio.to_thread(
+            generate_json, _NARRATIVE_CHECK_PROMPT.format(evidence=evidence, narrative=narrative[:2000]), None, 2000, "medium",
         )
-        parsed = json.loads(response_text)
-        if isinstance(parsed, list):
-            raw_zones = parsed
-        elif isinstance(parsed, dict) and "part" in parsed:
-            # See the matching comment in scan_all_damage_zones -- the model
-            # sometimes returns one bare zone object instead of a
-            # one-element array wrapping it.
-            raw_zones = [parsed]
-        elif isinstance(parsed, dict):
-            # A dict with several list-valued keys (e.g. a stray
-            # "confidence_scores": [0.85, 0.9] alongside the real zones
-            # list) previously picked whichever list came first, sometimes
-            # grabbing a list of bare numbers instead of zone objects and
-            # crashing every z.get(...) below with 'float' object has no
-            # attribute 'get'. Require the list's own elements to look like
-            # zone objects (dicts), not just any list.
-            raw_zones = next((v for v in parsed.values() if isinstance(v, list) and (not v or isinstance(v[0], dict))), [])
-        else:
-            raw_zones = []
-        if not raw_zones:
-            return []
-
-        image_w, image_h = Image.open(io.BytesIO(image_data)).size
-        zones = []
-        for z in raw_zones[:6]:
-            if not isinstance(z, dict):
-                continue
-            part = z.get("part")
-            if not part or part not in _SMALL_PARTS:
-                continue
-            bbox_norm = _grid_cell_bbox(z.get("grid_cell"))
-            if bbox_norm is None:
-                bbox_norm = z.get("bbox_normalized")
-                if isinstance(bbox_norm, list) and len(bbox_norm) == 4:
-                    if any(v > 1.5 or v < -0.5 for v in bbox_norm):
-                        bbox_norm = [
-                            bbox_norm[0] / image_w, bbox_norm[1] / image_h,
-                            bbox_norm[2] / image_w, bbox_norm[3] / image_h,
-                        ]
-                    bbox_norm = [round(max(0.0, min(1.0, v)), 4) for v in bbox_norm]
-                else:
-                    bbox_norm = None
-            damage_type = z.get("damage_type", "")
-            severity = z.get("severity", "moderate")
-            desc = z.get("description", "")
-            vehicle = z.get("vehicle")
-            if vehicle:
-                desc = f"{desc} ({vehicle})" if desc else vehicle
-            zones.append({
-                "part": part,
-                "vehicle": vehicle,
-                "damage_type": damage_type,
-                "severity": severity,
-                "confidence": round(min(100, max(0, z.get("confidence", 50))) / 100, 3),
-                "description": desc,
-                "bbox_normalized": bbox_norm,
-                "recommended_action": _action_for_damage_type(damage_type, severity),
-            })
-        return zones
     except Exception as e:
-        logger.warning(f"Small-parts follow-up scan failed: {e}")
-        return []
+        logger.warning(f"Narrative cross-check failed: {e}")
+        return None
+    verdict = result.get("verdict") if isinstance(result, dict) else None
+    reason = str(result.get("reason") or "").strip().rstrip(".") if isinstance(result, dict) else ""
+    if verdict == "consistent":
+        return "This is consistent with the claimant's account."
+    if verdict == "inconsistent":
+        return f"This does not match the claimant's account{': ' + reason if reason else ''}."
+    return None
 
 
-async def scan_all_damage_zones(image_data: bytes, is_damage_photo: Optional[bool] = None) -> List[Dict[str, Any]]:
+async def _summarize_collision(vehicles: List[Dict[str, Any]], zones: List[Dict[str, Any]], narrative: str = "") -> Optional[str]:
+    zones_by_vehicle = {v["index"]: [z for z in zones if z["vehicle_index"] == v["index"]] for v in vehicles}
+    damaged = [v for v in vehicles if zones_by_vehicle[v["index"]]]
+    if not damaged:
+        return None
+    parts_by_vehicle = {i: {z["part"] for z in zs} for i, zs in zones_by_vehicle.items()}
+    sentences = [s for s in [_contact_sentence(damaged, parts_by_vehicle)] if s]
+    sentences += [_parts_sentence(v, zones_by_vehicle[v["index"]]) for v in damaged]
+    narrative = (narrative or "").strip()
+    if narrative:
+        evidence = f"{len(vehicles)} vehicle(s) in the photo. " + " ".join(sentences)
+        check = await _narrative_check(evidence, narrative)
+        if check:
+            sentences.append(check)
+    return " ".join(sentences)
+
+
+async def analyze_vehicles_in_photo(
+    image_data: bytes,
+    is_damage_photo: Optional[bool] = None,
+    detections: Optional[List[Dict[str, Any]]] = None,
+    narrative: str = "",
+) -> Dict[str, Any]:
     """
-    Whole-photo scan for multiple distinct damage zones, in one vision-LLM
-    call -- complements the YOLO-detection-anchored functions above (which
-    only ever look at regions the trained detector already flagged) with a
-    broader qualitative pass that can surface several damaged parts per
-    photo, closer to a full damage-report breakdown (front bumper, bonnet,
-    headlamp, fender, ... each independently) rather than one region at a
-    time. Advisory only -- returns an empty list on any failure or if no
-    damage is visible, never raises.
+    Per-vehicle damage analysis: locate each vehicle, crop and upscale it,
+    list its damaged parts, read its plate, and summarise the photo (checked
+    against `narrative`, the claimant's own account, when given).
 
-    `is_damage_photo`, if the caller already ran classify_photo_purpose()
-    itself (e.g. to also decide whether to run describe_location_context()
-    on the same photo), skips a redundant second classification call.
+    `detections` are the trained YOLO damage detections for the same photo
+    (pixel bboxes + class); a zone they back gets corroborated_by_detector=True,
+    every other zone needs_confirmation=True.
+
+    Returns {"damage_zones": [...], "unverified_damage_zones": [...], "vehicles": [...],
+    "collision_summary": str | None}; unverified_damage_zones holds glass findings
+    the detector didn't back, kept out of the list and summary.
+    Never raises; empty result on failure.
     """
+    empty: Dict[str, Any] = {"damage_zones": [], "unverified_damage_zones": [], "vehicles": [], "collision_summary": None}
     try:
         if is_damage_photo is None:
             is_damage_photo = await classify_photo_purpose(image_data)
         if not is_damage_photo:
-            return []
+            return empty
 
-        grid_image = _add_grid_overlay(image_data)
-        response_text, small_parts_zones = await asyncio.gather(
-            asyncio.to_thread(
-                _vision_generate, _SCAN_PROMPT, [grid_image], VISION_MODEL, True, 90,
-            ),
-            _scan_small_parts_followup(image_data),
-        )
-        parsed = json.loads(response_text)
+        from vehicle_detector import detect_vehicles
+        from xeai_gateway_client import generate_vision
 
-        # The model doesn't reliably return a bare array despite the prompt
-        # asking for one -- it sometimes wraps it in {"damage_zones": [...]}
-        # or similar. Unwrap the first list-valued field if we got an object.
-        if isinstance(parsed, list):
-            raw_zones = parsed
-        elif isinstance(parsed, dict) and "part" in parsed:
-            # Despite the prompt asking for an array, the model sometimes
-            # returns a single bare zone object instead of a one-element
-            # list wrapping it (e.g. {"part": "Rear Bumper", ...} directly).
-            # Treat it as a single-zone list rather than falling through to
-            # the list-valued-key unwrap below, which would otherwise grab
-            # this object's own "bbox_normalized" float list and either
-            # crash (pre-fix) or silently discard the only zone found.
-            raw_zones = [parsed]
-        elif isinstance(parsed, dict):
-            # See the matching comment in _scan_small_parts_followup -- only
-            # accept a list whose elements look like zone objects, not just
-            # any list-valued key (a stray numeric list previously got
-            # picked instead and crashed every z.get(...) below).
-            raw_zones = next((v for v in parsed.values() if isinstance(v, list) and (not v or isinstance(v[0], dict))), [])
-        else:
-            raw_zones = []
-        if not raw_zones:
-            return []
+        image = Image.open(io.BytesIO(image_data)).convert("RGB")
+        image_w, image_h = image.size
+        detected = await asyncio.to_thread(detect_vehicles, image_data)
+        boxes = [v["bbox"] for v in detected] or [[0.0, 0.0, float(image_w), float(image_h)]]
+        crops = [_crop_vehicle(image, b) for b in boxes]
 
-        image_w, image_h = Image.open(io.BytesIO(image_data)).size
+        async def _scan(crop_bytes: bytes) -> Optional[Dict[str, Any]]:
+            try:
+                # temperature 0: the same photo must give the same findings on re-analysis
+                parsed = json.loads(await asyncio.to_thread(
+                    generate_vision, _VEHICLE_SCAN_PROMPT, [crop_bytes], 1024, True, 90, 3, 0.0,
+                ))
+                return parsed if isinstance(parsed, dict) else None
+            except Exception as e:
+                logger.warning(f"Vehicle crop scan failed: {e}")
+                return None
 
-        zones = []
-        for z in raw_zones[:10]:
-            if not isinstance(z, dict):
+        scans = await asyncio.gather(*[_scan(c) for c, _ in crops])
+        dets_by_crop = _assign_detections_to_vehicles(detections or [], [box for _, box in crops])
+        detection_index = {id(d): i for i, d in enumerate(detections or [])}
+
+        vehicles, zones, unverified = [], [], []
+        for crop_index, ((_, crop_box), scan) in enumerate(zip(crops, scans)):
+            if not scan:
                 continue
-            part = z.get("part")
-            if not part or part not in _VALID_PARTS:
-                continue
-            # Trust the model's grid-cell pick over its raw float coordinates
-            # whenever we have one -- picking a labeled cell out of a small
-            # visible grid is a far more reliable task for these models than
-            # regressing bbox floats freehand (a live claim placed "Roof" on
-            # the ground, nowhere near either vehicle, using the raw-float
-            # path this replaces as the fallback).
-            bbox_norm = _grid_cell_bbox(z.get("grid_cell"))
-            if bbox_norm is None:
-                bbox_norm = z.get("bbox_normalized")
-                if isinstance(bbox_norm, list) and len(bbox_norm) == 4:
-                    # The model doesn't reliably normalize to 0-1 either --
-                    # if any coordinate is out of that range, treat the whole
-                    # box as pixel coordinates and normalize against the
-                    # image's actual dimensions instead of discarding it.
-                    if any(v > 1.5 or v < -0.5 for v in bbox_norm):
-                        bbox_norm = [
-                            bbox_norm[0] / image_w, bbox_norm[1] / image_h,
-                            bbox_norm[2] / image_w, bbox_norm[3] / image_h,
-                        ]
-                    bbox_norm = [round(max(0.0, min(1.0, v)), 4) for v in bbox_norm]
-                else:
-                    bbox_norm = None
-            damage_type = z.get("damage_type", "")
-            severity = z.get("severity", "moderate")
-            zones.append({
-                "part": part,
-                "vehicle": z.get("vehicle"),
-                "damage_type": damage_type,
-                "severity": severity,
-                "confidence": round(min(100, max(0, z.get("confidence", 50))) / 100, 3),
-                "description": z.get("description", ""),
-                "bbox_normalized": bbox_norm,
-                "recommended_action": _action_for_damage_type(damage_type, severity),
-            })
+            facing = str(scan.get("facing") or "").lower()
+            facing = facing if facing in ("front", "rear", "side") else "unknown"
+            vehicle = {
+                "index": len(vehicles) + 1,
+                "description": str(scan.get("vehicle") or "vehicle"),
+                "facing": facing,
+                "plate": _clean_plate(scan.get("plate")),
+                "bbox_normalized": [round(crop_box[0] / image_w, 4), round(crop_box[1] / image_h, 4),
+                                    round(crop_box[2] / image_w, 4), round(crop_box[3] / image_h, 4)],
+            }
+            vehicles.append(vehicle)
+            seen = set()
+            for cand in (scan.get("damaged_parts") or [])[:12]:
+                scanned_part = cand.get("part") if isinstance(cand, dict) else None
+                if scanned_part not in _VALID_PARTS:
+                    continue
+                part = _align_part_with_facing(scanned_part, facing)
+                if not part or part in seen:
+                    continue
+                seen.add(part)
+                damage_type = cand.get("damage_type", "")
+                severity = cand.get("severity", "moderate")
+                coarse_bbox = _position_to_bbox(cand.get("position"), crop_box, image_w, image_h)
+                support = _find_detector_support(part, coarse_bbox, dets_by_crop[crop_index], image_w, image_h)
+                zone = {
+                    "part": part,
+                    "vehicle": vehicle["description"],
+                    "vehicle_index": vehicle["index"],
+                    "damage_type": damage_type,
+                    "severity": severity,
+                    "confidence": 0.8 if support else 0.5,
+                    "description": _rename_part_in_text(cand.get("description", ""), scanned_part, part),
+                    # Lets the UI show one row instead of two when the backing
+                    # detection is already listed under the same part name.
+                    "detection_index": detection_index[id(support)] if support else None,
+                    # Only a detector-backed finding gets a box, drawn where the
+                    # detector found the damage; the scan's own coarse position
+                    # landed on the wrong vehicle too often to draw.
+                    "bbox_normalized": [
+                        round(support["bbox"][0] / image_w, 4), round(support["bbox"][1] / image_h, 4),
+                        round(support["bbox"][2] / image_w, 4), round(support["bbox"][3] / image_h, 4),
+                    ] if support else None,
+                    "recommended_action": _action_for_damage_type(damage_type, severity),
+                    "corroborated_by_detector": bool(support),
+                    "needs_confirmation": not support,
+                }
+                # Reflections on intact glass are this scan's most common false
+                # finding (4 of 7 windscreen findings on the test set), so glass
+                # is only listed when the damage detector also found a crack on
+                # this vehicle; otherwise it's set aside for the assessor.
+                (unverified if part in _GLASS_PARTS and not support else zones).append(zone)
 
-        # Fold in the small-parts follow-up, skipping any part the main
-        # scan already caught on its own.
-        found_parts = {z["part"] for z in zones}
-        for sz in small_parts_zones:
-            if sz["part"] not in found_parts:
-                zones.append(sz)
-                found_parts.add(sz["part"])
-
-        return zones[:12]
+        summary = await _summarize_collision(vehicles, zones, narrative)
+        return {"damage_zones": zones, "unverified_damage_zones": unverified, "vehicles": vehicles, "collision_summary": summary}
     except Exception as e:
-        logger.warning(f"Whole-photo damage zone scan failed: {e}")
-        return []
+        logger.warning(f"Per-vehicle photo analysis failed: {e}")
+        return empty
+
+
+# parts_v1_yolov8n_seg (see parts_segmenter.py) outputs a coarser 13-class
+# taxonomy than _VALID_PARTS -- its source labels never distinguished
+# left/right or front/rear for fender, door, roof, trunk. Classes below map
+# 1:1; "sided" classes get left/right resolved from bbox x-position
+# (camera-left/right, a known simplification); fender/door/roof/trunk are
+# left to the existing VLM path entirely since neither side nor front/rear
+# can be recovered from this model's own labels.
+_GEOMETRIC_DIRECT_MAP = {
+    "Front Bumper": "Front Bumper",
+    "Rear Bumper": "Rear Bumper",
+    "Bonnet/Hood": "Bonnet/Hood",
+    "Windscreen": "Windscreen",
+    "Rear Windscreen": "Rear Windscreen",
+}
+_GEOMETRIC_SIDED_MAP = {
+    "Headlamp": ("Left Headlamp", "Right Headlamp"),
+    "Taillamp": ("Left Taillamp", "Right Taillamp"),
+    "Wing Mirror": ("Left Front Wing Mirror", "Right Front Wing Mirror"),
+}
+_GEOMETRIC_MIN_OVERLAP = 0.4
+_GEOMETRIC_MIN_PART_CONF = 0.4
+
+
+def _bbox_overlap_ratio(damage_bbox: List[float], part_bbox: List[float]) -> float:
+    """Intersection area as a fraction of the damage bbox's own area."""
+    ax1, ay1, ax2, ay2 = damage_bbox
+    bx1, by1, bx2, by2 = part_bbox
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    area = max(1e-6, (ax2 - ax1) * (ay2 - ay1))
+    return inter / area
+
+
+def _geometric_part_assignment(image_data: bytes, bbox: List[float]) -> Optional[Dict[str, Any]]:
+    """Grounds the part name in the parts-segmentation model's pixels
+    instead of a VLM text guess, for the subset of classes where this
+    model's coarser taxonomy maps unambiguously onto _VALID_PARTS. Returns
+    None (falls through to the VLM path) for anything it can't resolve."""
+    try:
+        from parts_segmenter import segment_parts, LOW_TRUST_PARTS
+        from PIL import Image
+
+        parts = segment_parts(image_data)
+        if not parts:
+            return None
+        image_width = Image.open(io.BytesIO(image_data)).width
+
+        best, best_overlap = None, 0.0
+        for p in parts:
+            if p["part"] in LOW_TRUST_PARTS or p["confidence"] < _GEOMETRIC_MIN_PART_CONF:
+                continue
+            if p["part"] not in _GEOMETRIC_DIRECT_MAP and p["part"] not in _GEOMETRIC_SIDED_MAP:
+                continue
+            overlap = _bbox_overlap_ratio(bbox, p["bbox"])
+            if overlap > best_overlap:
+                best_overlap, best = overlap, p
+
+        if best is None or best_overlap < _GEOMETRIC_MIN_OVERLAP:
+            return None
+
+        name = best["part"]
+        if name in _GEOMETRIC_DIRECT_MAP:
+            resolved = _GEOMETRIC_DIRECT_MAP[name]
+        else:
+            left_name, right_name = _GEOMETRIC_SIDED_MAP[name]
+            part_cx = (best["bbox"][0] + best["bbox"][2]) / 2
+            resolved = left_name if part_cx < image_width / 2 else right_name
+
+        return {"part": resolved, "damage_description": "", "source": "geometric"}
+    except Exception as e:
+        logger.warning(f"Geometric part assignment failed: {e}")
+        return None
 
 
 async def identify_specific_part(image_data: bytes, bbox: List[float]) -> Optional[Dict[str, Any]]:
@@ -572,10 +773,18 @@ async def identify_specific_part(image_data: bytes, bbox: List[float]) -> Option
     callers should keep their existing generic label in either case."""
     if not bbox or len(bbox) != 4:
         return None
+
+    geometric = _geometric_part_assignment(image_data, bbox)
+    if geometric is not None:
+        return geometric
+
     try:
         crop_bytes = crop_and_zoom(image_data, bbox)
+        # Send the full photo first (orientation context) then the zoomed
+        # crop (what's actually being identified) -- a crop alone has no
+        # way to tell front from rear or left from right, see _PROMPT.
         response_text = await asyncio.to_thread(
-            _vision_generate, _PROMPT, [crop_bytes], VISION_MODEL, True, 60,
+            _vision_generate, _PROMPT, [image_data, crop_bytes], VISION_MODEL, True, 60,
         )
         result = json.loads(response_text)
         part = result.get("part")

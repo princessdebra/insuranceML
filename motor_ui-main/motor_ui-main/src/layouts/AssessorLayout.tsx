@@ -1,5 +1,6 @@
 import { ReactNode, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
+import NotificationBell from "@/components/hub/NotificationBell";
 
 interface AssessorLayoutProps {
   children: ReactNode;
@@ -116,10 +117,7 @@ export default function AssessorLayout({ children, assessorName, assessorId }: A
             <button className="relative text-muted-foreground hover:text-primary transition-colors">
               <span className="material-symbols-outlined">search</span>
             </button>
-            <button className="relative text-muted-foreground hover:text-primary transition-colors">
-              <span className="material-symbols-outlined">notifications</span>
-              <span className="absolute top-0 right-0 size-2 bg-destructive rounded-full border-2 border-card"></span>
-            </button>
+            <NotificationBell />
           </div>
         </header>
         {children}

@@ -1,3 +1,4 @@
+import PremiumSelect from "@/components/PremiumSelect";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { getLiveAssessmentOperations, LiveOperation } from "@/lib/api";
@@ -72,27 +73,33 @@ export default function LiveOperationsTable() {
           <p className="text-xs text-muted-foreground mt-1">Every assessment currently in the system, in real time</p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
-          <select
+          <PremiumSelect
+            compact
+            searchable={false}
             value={statusFilter}
-            onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
-            className="px-3 py-2 border border-border rounded-lg text-sm bg-background text-foreground focus:ring-2 focus:ring-primary/50 outline-none"
-          >
-            <option value="">All Statuses</option>
-            <option value="Inspection">Inspection</option>
-            <option value="AI Review">AI Review</option>
-            <option value="Overdue">Overdue</option>
-            <option value="Completed">Completed</option>
-          </select>
-          <select
+            onChange={(v) => { setStatusFilter(v); setPage(1); }}
+            minPanelWidth={190}
+            options={[
+              { value: "", label: "All Statuses" },
+              { value: "Inspection", label: "Inspection" },
+              { value: "AI Review", label: "AI Review" },
+              { value: "Overdue", label: "Overdue" },
+              { value: "Completed", label: "Completed" },
+            ]}
+          />
+          <PremiumSelect
+            compact
+            searchable={false}
             value={riskFilter}
-            onChange={(e) => { setRiskFilter(e.target.value); setPage(1); }}
-            className="px-3 py-2 border border-border rounded-lg text-sm bg-background text-foreground focus:ring-2 focus:ring-primary/50 outline-none"
-          >
-            <option value="">All AI Risk</option>
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-          </select>
+            onChange={(v) => { setRiskFilter(v); setPage(1); }}
+            minPanelWidth={190}
+            options={[
+              { value: "", label: "All AI Risk" },
+              { value: "low", label: "Low" },
+              { value: "medium", label: "Medium" },
+              { value: "high", label: "High" },
+            ]}
+          />
         </div>
       </div>
 

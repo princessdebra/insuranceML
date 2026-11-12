@@ -85,6 +85,7 @@ def build_structured_intake_block(
     witness_details: Optional[str] = None,
     injuries_reported: Optional[str] = None,
     injury_details: Optional[str] = None,
+    claim_type: str = "motor",
 ) -> str:
     """
     Turn the intake wizard's explicit structured answers (third party
@@ -102,21 +103,26 @@ def build_structured_intake_block(
     """
     lines = []
 
-    if third_party_involved == "Yes":
-        lines.append(f"Third-party vehicle/party involved: {third_party_details or 'details not provided'}")
-        lines.append(f"Third party fled the scene before details were exchanged: {third_party_fled or 'not specified'}")
-        # Claimant-confirmed collision geometry -- physics reconstruction
-        # previously had to guess this from narrative wording (or defaulted
-        # to a fixed 90-degree T-bone layout regardless of what actually
-        # happened), which produced a simulation that could contradict the
-        # claimant's own account. Asked directly at intake, using the exact
-        # phrasing ("left side"/"right side"/"rear"/"front") already
-        # recognized by the narrative-keyword impact-zone inference, so it
-        # can be prioritized as a confirmed fact over any narrative guess.
-        if other_vehicle_position:
-            lines.append(f"Position of other vehicle at moment of impact (claimant-confirmed): {other_vehicle_position}")
-    else:
-        lines.append("Single-vehicle incident — no third party involved")
+    # Third-party/other-vehicle facts only mean something for a Motor claim
+    # -- "single-vehicle incident, no third party involved" read as nonsense
+    # noise on a Domestic burglary or Marine cargo-shortage narrative once
+    # those claim types started reaching this same submission endpoint.
+    if claim_type == "motor":
+        if third_party_involved == "Yes":
+            lines.append(f"Third-party vehicle/party involved: {third_party_details or 'details not provided'}")
+            lines.append(f"Third party fled the scene before details were exchanged: {third_party_fled or 'not specified'}")
+            # Claimant-confirmed collision geometry -- physics reconstruction
+            # previously had to guess this from narrative wording (or defaulted
+            # to a fixed 90-degree T-bone layout regardless of what actually
+            # happened), which produced a simulation that could contradict the
+            # claimant's own account. Asked directly at intake, using the exact
+            # phrasing ("left side"/"right side"/"rear"/"front") already
+            # recognized by the narrative-keyword impact-zone inference, so it
+            # can be prioritized as a confirmed fact over any narrative guess.
+            if other_vehicle_position:
+                lines.append(f"Position of other vehicle at moment of impact (claimant-confirmed): {other_vehicle_position}")
+        else:
+            lines.append("Single-vehicle incident — no third party involved")
 
     if police_reported == "Yes":
         lines.append(f"Reported to police: Yes (OB/Abstract number: {police_ob_number or 'not provided'})")
@@ -433,6 +439,19 @@ async def assess_narrative_completeness(
     narrative: str = Form(..., description="Claimant's narrative so far"),
     claim_type: str = Form("", description="motor / marine / domestic"),
     round: int = Form(0, description="How many clarification rounds already asked this claim"),
+    full_extraction: bool = Form(
+        False,
+        description="If true, also extract date/location/driver/cost from a single up-front "
+                     "combined narrative, instead of assuming those were already asked separately.",
+    ),
+    extra_fields: str = Form(
+        "",
+        description="JSON object of {field_name: plain-language description} for additional "
+                     "domain-specific structured fields to pull out of the same narrative -- e.g. "
+                     "Marine's vessel_speed_knots/sea_state/point_of_impact, or GIT's vehicle_reg/"
+                     "overturn_cause -- so a claim type with its own field set doesn't need its own "
+                     "hardcoded extraction schema on this endpoint.",
+    ),
 ):
     """
     Agentic Claims Intake: assess whether the claimant's narrative so far
@@ -444,9 +463,62 @@ async def assess_narrative_completeness(
     fixed script. Capped at 2 clarification rounds so it can't loop
     indefinitely, and fails open (never blocks submission) if the model
     call itself fails.
+
+    `full_extraction=True` is the "max 3 questions" intake mode: the
+    claimant's very first answer is one combined "describe what happened"
+    question with bracketed hints, so this also has to pull out
+    incident_date/incident_location/driver_name/estimated_cost -- fields the
+    narrower, legacy mode assumes were already asked as separate steps.
     """
     if round >= 2:
         return {"sufficient": True, "clarifying_question": None, "missing_aspect": None, "extracted_facts": {}}
+
+    extra_fields_instructions = ""
+    extra_fields_schema = ""
+    if full_extraction:
+        extra_fields_instructions = """
+This claimant was asked ONE combined question covering everything at once (what happened, when,
+where, who was driving, and whether police/witnesses/injuries were involved) -- nothing has been
+asked separately before this. So also extract, when explicitly stated or unambiguous:
+- incident_date: the date/time of the incident, normalized to "YYYY-MM-DD" if a full date is
+  given (assume the current year if only day/month given), or null if not stated.
+- incident_location: a short phrase naming where it happened, or null if not stated.
+- driver_name: the name of the person driving the insured vehicle, or null if not stated (do not
+  guess the claimant's own name is the driver unless they say so or it's a first-person account
+  like "I was driving").
+- estimated_cost: a numeric estimate of repair/damage cost if a figure is mentioned, or null.
+Leave any of these null rather than guessing if the narrative doesn't address it -- they will be
+asked as a follow-up only when still missing.
+"""
+        extra_fields_schema = """,
+        "incident_date": "YYYY-MM-DD"/null,
+        "incident_location": "short phrase"/null,
+        "driver_name": "name"/null,
+        "estimated_cost": number/null"""
+
+    # Domain-specific fields (Marine hull speed/heading/sea-state, GIT
+    # vehicle/driver/transporter, etc) are supplied by the caller rather than
+    # hardcoded here -- keeps this one endpoint reusable across claim types
+    # instead of needing a new copy of the prompt per domain.
+    dynamic_fields: dict = {}
+    if extra_fields:
+        try:
+            parsed = json.loads(extra_fields)
+            if isinstance(parsed, dict):
+                dynamic_fields = parsed
+        except Exception:
+            dynamic_fields = {}
+
+    dynamic_instructions = ""
+    dynamic_schema = ""
+    if dynamic_fields:
+        dynamic_instructions = (
+            "\nAlso extract these additional fields when explicitly stated or unambiguous "
+            "(leave null rather than guessing if the narrative doesn't address one):\n"
+            + "\n".join(f"- {k}: {v}" for k, v in dynamic_fields.items())
+            + "\n"
+        )
+        dynamic_schema = ",\n" + ",\n".join(f'        "{k}": "value or null"' for k in dynamic_fields.keys())
 
     prompt = f"""
 You are assisting with First Notification of Loss (FNOL) intake for a {claim_type or "motor"} insurance claim.
@@ -454,8 +526,8 @@ You are assisting with First Notification of Loss (FNOL) intake for a {claim_typ
 Claimant's narrative so far:
 "{narrative}"
 
-Note: the incident date and general location have ALREADY been captured separately earlier in
-this conversation -- do not ask about those. Focus only on the narrative itself: how the incident
+{"" if full_extraction else '''Note: the incident date and general location have ALREADY been captured separately earlier in
+this conversation -- do not ask about those. '''}Focus on the narrative itself: how the incident
 actually occurred (the sequence of events / mechanism), what damage resulted, and who or what
 else was involved (other vehicle, pedestrian, object, etc).
 
@@ -472,7 +544,7 @@ confirmed with the claimant instead of asked cold. Only fill a field when the na
 or unambiguous about it (e.g. describing a collision with another vehicle clearly means a third
 party was involved; "no injuries" clearly means injuries_reported is No). Leave a field null if the
 narrative is silent on it or genuinely ambiguous -- do not guess.
-
+{extra_fields_instructions}{dynamic_instructions}
 Respond in JSON only:
 {{
     "sufficient": true/false,
@@ -483,7 +555,7 @@ Respond in JSON only:
         "third_party_summary": "one short phrase describing the other party/vehicle if involved, or null",
         "police_reported": "Yes"/"No"/null,
         "witnesses_present": "Yes"/"No"/null,
-        "injuries_reported": "Yes"/"No"/null
+        "injuries_reported": "Yes"/"No"/null{extra_fields_schema}{dynamic_schema}
     }}
 }}
 
@@ -649,6 +721,24 @@ async def _reprocess_claim_after_late_photos_background(claim_id: str):
             )
             member_photos = [(row["file_data"], row["filename"]) for row in cursor.fetchall()]
 
+        # Marine/Domestic's structured intake (vessel speed, loss type,
+        # heading, etc.) previously had nowhere to be re-read from on a
+        # reprocess -- it only ever existed in-memory at the original
+        # submission call, so a reprocess silently ran physics
+        # reconstruction against an empty incident_details every time,
+        # discarding the marine reconstruction entirely. Now that
+        # analyze_multiparty_claim persists it under
+        # analysis_result.incident_details (kept current by
+        # update_claim_member_fields), read it back here so a member's
+        # correction actually changes what physics reconstructs against.
+        stored_incident_details: Dict[str, Any] = {}
+        try:
+            existing_raw = claim.get("analysis_result")
+            if isinstance(existing_raw, str) and existing_raw:
+                stored_incident_details = json.loads(existing_raw).get("incident_details") or {}
+        except (json.JSONDecodeError, TypeError):
+            stored_incident_details = {}
+
         # Zero photos is a valid, common case here (a paper-form claim with
         # no photos at all, reprocessed purely because a pending field was
         # just filled in) -- analyze_multiparty_claim handles an empty photo
@@ -663,6 +753,7 @@ async def _reprocess_claim_after_late_photos_background(claim_id: str):
             member_id=claim.get("member_id"),
             policy_id=claim.get("policy_id"),
             claim_type=_resolve_claim_type(claim.get("policy_id")),
+            incident_details=stored_incident_details,
         )
 
         # Physics reconstruction (and its rendered video) only re-runs when
@@ -695,6 +786,7 @@ async def _reprocess_claim_after_late_photos_background(claim_id: str):
 @analysis_router.post("/speech-to-text")
 async def speech_to_text(
     audio: UploadFile = File(..., description="Recorded audio clip (webm/mp4/ogg/wav from MediaRecorder)"),
+    language: str = Form("en", description="'en' or 'sw' (Swahili)"),
 ):
     """
     **Transcribe a recorded voice answer to text**
@@ -712,7 +804,7 @@ async def speech_to_text(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty recording")
 
         import speech_to_text as stt
-        result = await asyncio.to_thread(stt.transcribe_audio, content, audio.filename or "audio.webm")
+        result = await asyncio.to_thread(stt.transcribe_audio, content, audio.filename or "audio.webm", "sw" if language == "sw" else "en")
         return result
     except HTTPException:
         raise
@@ -836,21 +928,33 @@ async def upload_and_ocr_document(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
 
+_CLAIM_FORM_SCHEMA_BY_CLAIM_TYPE = {
+    "motor": "claim_form",
+    "marine_hull": "marine_hull_claim_form",
+    "marine_cargo": "marine_cargo_claim_form",
+    "goods_in_transit": "goods_in_transit_claim_form",
+}
+
+
 @analysis_router.post("/claim-form/extract")
 async def extract_claim_form(
     analyst_id: str = Form(..., description="Analyst performing the extraction, for logging"),
     files: List[UploadFile] = File(..., description="One image per page of the filled paper claim form, OR a single multi-page PDF"),
+    claim_type: str = Form("motor", description="motor / marine_hull / marine_cargo / goods_in_transit -- selects which claim-form field schema to read the document against"),
 ):
     """
     **ANALYST ONLY: OCR a scanned/photographed physical claim form BEFORE a
     claim exists.**
 
-    This is the real analyst workflow: a member fills in and hands over the
-    paper "Motor Accident Claim Form" (policy details, vehicle, accident
-    circumstances, damage, driver/owner statements...), and the analyst's
-    job is to get that form's contents into the system -- not to re-type it
-    while re-interviewing the member over the phone (the older
-    ClaimChatbot(analystMode) flow this replaces for form-based intake).
+    This is the real analyst workflow: a member fills in and hands over a
+    paper claim form -- Motor's "Motor Accident Claim Form" (policy details,
+    vehicle, accident circumstances, damage, driver/owner statements...), or
+    one of the Marine paper forms (Hull/Cargo/Goods In Transit -- insured,
+    vessel or shipment details, loss circumstances) -- and the analyst's job
+    is to get that form's contents into the system, not to re-type it while
+    re-interviewing the member over the phone. `claim_type` selects which of
+    the four field schemas in document_ocr.py to read the document against,
+    since each paper form asks genuinely different questions.
 
     Runs all page images through one vision-model call so multi-page
     answers (e.g. a statement that continues onto page 2) get merged
@@ -860,10 +964,14 @@ async def extract_claim_form(
     persisted here. The analyst reviews/corrects the returned fields in the
     UI, then the normal /check-coverage -> /create-claim -> /api/analysis/member
     pipeline runs with the (possibly-edited) extracted values. The original
-    page images can be attached afterward via /documents/upload with
-    document_type=claim_form once a claim_id exists.
+    page images can be attached afterward via /documents/upload with the
+    matching document_type once a claim_id exists.
     """
     try:
+        document_type = _CLAIM_FORM_SCHEMA_BY_CLAIM_TYPE.get(claim_type)
+        if document_type is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                 detail=f"Unknown claim_type '{claim_type}' -- expected one of {list(_CLAIM_FORM_SCHEMA_BY_CLAIM_TYPE)}")
         if not files:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="At least one page image or a PDF is required")
         if len(files) > 8:
@@ -896,9 +1004,9 @@ async def extract_claim_form(
                 images.append(content)
 
         from document_ocr import extract_document_data
-        ocr_result = await extract_document_data(images, files[0].filename, "claim_form")
+        ocr_result = await extract_document_data(images, files[0].filename, document_type)
 
-        logger.info(f"Analyst {analyst_id} extracted claim form from {len(files)} page(s), confidence={ocr_result.get('extraction_confidence')}")
+        logger.info(f"Analyst {analyst_id} extracted {claim_type} claim form from {len(files)} page(s), confidence={ocr_result.get('extraction_confidence')}")
 
         return {
             "success": True,
@@ -957,10 +1065,11 @@ async def upload_tracking_data(
     overturning, and Marine Cargo temperature-excursion claims -- these are
     CSV/log files, not images, so this is deliberately a separate endpoint
     from /documents/upload rather than overloading that one's image-only
-    validation. Stores the raw file only; row-by-row parsing into a
-    structured timeline (for an actual physics/plausibility check) is a
-    later phase -- this makes the evidence attachable and retrievable now
-    rather than blocking on that.
+    validation. Parses the CSV once, at upload time (tracking_data_parser.py),
+    into `parsed_summary` -- the same "parse once, store structured JSON"
+    pattern document_ocr.py already uses for documents -- so the physics/
+    plausibility reconstruction that runs later reads structured points, not
+    raw file bytes.
     """
     try:
         if len(file.filename or "") == 0:
@@ -990,12 +1099,24 @@ async def upload_tracking_data(
         if not authorized:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to upload tracking data for this claim")
 
+        from tracking_data_parser import parse_tracking_csv
+        parsed_summary = parse_tracking_csv(data_type, content)
+        if parsed_summary.get("error"):
+            logger.warning(f"Tracking data upload for {claim_id}: parse issue -- {parsed_summary['error']}")
+
         tracking_id = db_manager.store_tracking_data(
             claim_id=claim_id, party=party, data_type=data_type,
             filename=file.filename, file_data=content,
+            parsed_summary=parsed_summary,
         )
-        logger.info(f"Tracking data uploaded for {claim_id}: {file.filename} ({data_type}) -> id {tracking_id}")
-        return {"success": True, "tracking_id": tracking_id, "claim_id": claim_id, "data_type": data_type}
+        logger.info(
+            f"Tracking data uploaded for {claim_id}: {file.filename} ({data_type}) -> id {tracking_id}, "
+            f"parsed {len(parsed_summary.get('points', []))} point(s)"
+        )
+        return {
+            "success": True, "tracking_id": tracking_id, "claim_id": claim_id, "data_type": data_type,
+            "points_parsed": len(parsed_summary.get("points", [])),
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -1152,6 +1273,33 @@ async def list_claim_photos(claim_id: str, party: Optional[str] = Query(None)):
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
 
+def _maybe_start_deferred_analysis(claim_id: str, background_tasks) -> Optional[bool]:
+    """For a claim an analyst filed from a paper form / phone call, the AI analysis is held back until the
+    member has answered every blank field AND uploaded at least one photo. Returns None when the claim isn't
+    deferred (caller keeps its normal behaviour), True when this call started the analysis, False when it is
+    still waiting."""
+    claim = db_manager.get_claim(claim_id)
+    if not claim or not claim.get("analysis_deferred"):
+        return None
+    try:
+        pending = json.loads(claim.get("pending_member_fields") or "[]")
+    except (json.JSONDecodeError, TypeError):
+        pending = []
+    with db_manager.get_connection() as conn:
+        photos = conn.execute(
+            "SELECT COUNT(*) n FROM claim_photo_files WHERE claim_id = ? AND party = 'member'", (claim_id,)
+        ).fetchone()["n"]
+    if pending or photos == 0:
+        return False
+    with db_manager.get_connection() as conn:
+        conn.execute("UPDATE claims SET analysis_deferred = 0 WHERE claim_id = ?", (claim_id,))
+        db_manager.add_claim_status(conn, claim_id, "analysis_started", "system",
+                                    "Member supplied the missing details and photos -- analysis started")
+        conn.commit()
+    background_tasks.add_task(_reprocess_claim_after_late_photos_background, claim_id)
+    return True
+
+
 @analysis_router.post("/claim/{claim_id}/photos")
 async def add_claim_photos(
     claim_id: str,
@@ -1211,7 +1359,8 @@ async def add_claim_photos(
             stored.append({"photo_id": photo_id, "filename": photo.filename})
 
         if stored:
-            background_tasks.add_task(_reprocess_claim_after_late_photos_background, claim_id)
+            if _maybe_start_deferred_analysis(claim_id, background_tasks) is None:
+                background_tasks.add_task(_reprocess_claim_after_late_photos_background, claim_id)
 
         logger.info(f"{len(stored)} photo(s) added to {claim_id} by {uploader_type} {uploader_id} — full re-analysis queued")
         return {"success": True, "claim_id": claim_id, "photos_added": len(stored), "photos": stored}
@@ -1230,6 +1379,32 @@ MEMBER_FIELD_LABELS = {
     "estimated_cost": "Estimated Repair Cost (KES)",
     "location": "Incident Location",
     "narrative": "What Happened (narrative)",
+    # Marine/Goods-in-Transit structured intake -- see
+    # DatabaseManager.MEMBER_EDITABLE_INCIDENT_FIELDS. These live inside
+    # analysis_result.incident_details, not a flat `claims` column, but
+    # share the same notify/pending-fields/member-update-fields mechanism.
+    "loss_type": "Loss Type",
+    "vessel_id": "Vessel ID",
+    "navigation_zone": "Navigation Zone",
+    "vessel_speed_knots": "Vessel Speed (knots)",
+    "vessel_heading": "Vessel Heading",
+    "sea_state": "Sea State",
+    "other_vessel_involved": "Other Vessel Involved",
+    "other_vessel_details": "Other Vessel Details",
+    "other_vessel_speed_knots": "Other Vessel Speed (knots)",
+    "other_vessel_heading": "Other Vessel Heading",
+    "point_of_impact": "Point of Impact",
+    "water_depth_m": "Water Depth (m)",
+    "tide_state": "Tide State",
+    "damage_location": "Damage Location",
+    "shipment_id": "Shipment ID",
+    "vehicle_reg": "Vehicle Registration",
+    "driver_name": "Driver",
+    "transporter_name": "Transporter",
+    "vehicle_speed_kmh": "Vehicle Speed (km/h)",
+    "road_conditions": "Road Conditions",
+    "other_vehicle_involved": "Other Vehicle Involved",
+    "overturn_cause": "Cause of Overturning",
 }
 
 
@@ -1287,6 +1462,7 @@ async def notify_member_to_add_photos(
             member_id=member_id,
             claim_id=claim_id,
             missing_field_labels=[MEMBER_FIELD_LABELS[f] for f in missing_list],
+            claim_category=_resolve_claim_type(claim.get("policy_id")),
         )
 
         if sent:
@@ -1332,7 +1508,8 @@ async def member_update_claim_fields(
         # background reprocessing photo uploads use, so this claim ends up
         # analyzed/visible with the member's real answer either way.
         if result.get("updated"):
-            background_tasks.add_task(_reprocess_claim_after_late_photos_background, claim_id)
+            if _maybe_start_deferred_analysis(claim_id, background_tasks) is None:
+                background_tasks.add_task(_reprocess_claim_after_late_photos_background, claim_id)
         return {"success": True, **result}
 
     except PermissionError as e:
@@ -1438,6 +1615,7 @@ async def submit_member_claim(
     injuries_reported: Optional[str] = Form(None),
     injury_details: Optional[str] = Form(None),
     id_document: Optional[UploadFile] = File(None, description="Photo of national ID or driving licence — optional"),
+    defer_analysis: bool = Form(False, description="Analyst-filed claim: store it, but hold the AI analysis until the member has supplied the missing details and photos"),
     structured_details: Optional[str] = Form(
         None,
         description=(
@@ -1518,12 +1696,15 @@ async def submit_member_claim(
                 logger.warning(f"Could not parse structured_details JSON for {claim_id}, ignoring: {structured_details!r}")
 
         clean_narrative = ValidationUtils.sanitize_narrative(narrative)
+        submission_claim_row = db_manager.get_claim(claim_id) or {}
+        submission_claim_type = _resolve_claim_type(submission_claim_row.get("policy_id"))
         structured_block = build_structured_intake_block(
             third_party_involved, third_party_details, third_party_fled,
             other_vehicle_position,
             police_reported, police_ob_number,
             witnesses_present, witness_details,
             injuries_reported, injury_details,
+            claim_type=submission_claim_type,
         )
         enriched_narrative = f"{structured_block}\n\nCLAIMANT NARRATIVE:\n{clean_narrative}"
 
@@ -1534,11 +1715,19 @@ async def submit_member_claim(
         # again (COALESCE keeps whatever was first set) -- the repair-shop
         # stage's estimate then becomes the "final" figure the
         # cost_escalation business rule compares against.
+        # The full account (narrative + structured intake facts) is stored
+        # now too, not just handed to the background analysis in memory.
+        # Every later re-analysis (a late photo, a member filling in a
+        # missing field) re-reads claims.narrative, which until the first
+        # analysis finished was only the short brief description written at
+        # claim creation -- so a re-run lost the third-party vehicle, the
+        # speeds and the police/witness facts, and physics flipped from
+        # "rear-ended a stopped matatu" to "hit a fixed barrier".
         with db_manager.get_connection() as conn:
             conn.execute(
-                "UPDATE claims SET member_id = ?, "
+                "UPDATE claims SET member_id = ?, narrative = ?, "
                 "initial_estimated_cost = COALESCE(initial_estimated_cost, ?) WHERE claim_id = ?",
-                (member_id, estimated_cost, claim_id)
+                (member_id, enriched_narrative, estimated_cost, claim_id)
             )
             conn.commit()
 
@@ -1546,11 +1735,18 @@ async def submit_member_claim(
         # takes minutes under shared-GPU load. The member never sees any of
         # its output (fraud data is deliberately hidden from submitters), so
         # it runs in the background — the acknowledgment below doesn't wait.
-        background_tasks.add_task(
-            _process_member_claim_background,
-            claim_id, enriched_narrative, photo_data, estimated_cost, location,
-            id_document_data, parsed_structured_details,
-        )
+        if defer_analysis:
+            with db_manager.get_connection() as conn:
+                conn.execute("UPDATE claims SET analysis_deferred = 1, estimated_cost = ? WHERE claim_id = ?", (estimated_cost, claim_id))
+                db_manager.add_claim_status(conn, claim_id, "awaiting_member_evidence", "system",
+                                            "Waiting for the member to supply the missing details and photos before analysis starts")
+                conn.commit()
+        else:
+            background_tasks.add_task(
+                _process_member_claim_background,
+                claim_id, enriched_narrative, photo_data, estimated_cost, location,
+                id_document_data, parsed_structured_details,
+            )
 
         logger.info(f"Member submission accepted for {claim_id} — analysis running in background")
 
@@ -2511,7 +2707,7 @@ async def get_ai_decision_trace(claim_id: str):
                         {"label": "Severity estimated", "done": True, "detail": z.get("severity")},
                         {"label": "Repair/Replace recommendation", "done": True, "detail": z.get("recommended_action")},
                         {"label": "Confidence", "done": True, "detail": f"{round((conf or 0) * 100)}%"},
-                        {"label": "Human verification required", "done": True, "detail": "YES" if low_conf else "Recommended"},
+                        {"label": "Human verification required", "done": True, "detail": "YES" if (low_conf or z.get("needs_confirmation")) else "Recommended"},
                     ],
                     "confidence": conf,
                     "low_confidence": low_conf,
@@ -3207,6 +3403,15 @@ async def get_full_fraud_analysis(
                 "v1_impact_vertex_xyz": physics_summary.get('v1_impact_vertex_xyz'),
                 "terrain_adjusted":    physics_summary.get('terrain_adjusted'),
                 "slope_adjustment_kmh": physics_summary.get('slope_adjustment_kmh'),
+                "simulation_video_path": physics_summary.get('simulation_video_path'),
+                # Marine Cargo only -- real temperature-log readings + safe-
+                # range band, the chart the frontend renders instead of a
+                # (nonsensical, since nothing moves) motion animation.
+                "temperature_chart":  physics_summary.get('temperature_chart'),
+                # Marine Hull only -- see marine_physics_engine.py.
+                "mass_breakdown": physics_summary.get('mass_breakdown'),
+                "ais_correlation": physics_summary.get('ais_correlation'),
+                "reconstruction_applicability": physics_summary.get('reconstruction_applicability'),
                 "impact_zone_v1":      physics_summary.get('impact_zone_v1'),
                 "impact_zone_v1_source": physics_summary.get('impact_zone_v1_source'),
                 "impact_zone_v1_detected_part": physics_summary.get('impact_zone_v1_detected_part'),
@@ -3718,6 +3923,11 @@ async def get_all_claims_analysis(
                     "inconsistencies":     physics_summary.get('inconsistencies', []) if physics_summary else [],
                     "signature":           physics_summary.get('signature') if physics_summary else None,
                     "timeline_metadata":   timeline_meta,
+                    "simulation_video_path": physics_summary.get('simulation_video_path') if physics_summary else None,
+                    "temperature_chart":   physics_summary.get('temperature_chart') if physics_summary else None,
+                    "mass_breakdown": physics_summary.get('mass_breakdown') if physics_summary else None,
+                    "ais_correlation": physics_summary.get('ais_correlation') if physics_summary else None,
+                    "reconstruction_applicability": physics_summary.get('reconstruction_applicability') if physics_summary else None,
                 },
                 "detection_summary": {
                     "total_anomalies":       len(all_anomalies),

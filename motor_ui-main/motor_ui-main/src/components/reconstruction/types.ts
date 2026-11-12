@@ -10,6 +10,9 @@ export type TelemetryFrame = {
   position: [number, number, number];
   velocity_kmh: number;
   is_colliding?: boolean;
+  /** Body heading in the simulation's world frame (degrees, counter-clockwise from +x). Present when the
+   * rigid-body impact model produced the telemetry; older timelines omit it. */
+  heading_deg?: number;
 };
 
 export type SimulationTimeline = {
@@ -20,6 +23,12 @@ export type SimulationTimeline = {
     v1_pre_impact_speed_kmh?: number;
     v2_pre_impact_speed_kmh?: number;
     friction_mu?: number;
+    impact_model?: string;
+    pose_fit?: {
+      speed_kmh: number; mu_road: number; impact_yaw_deg: number;
+      target_relative_yaw_deg: number | null; achieved_relative_yaw_deg: number;
+      striker_final_yaw_deg: number; struck_final_yaw_deg: number; evidence?: string[];
+    };
     [key: string]: any;
   };
   v1_insured_telemetry: TelemetryFrame[];
@@ -45,7 +54,7 @@ export type PhysicsComparison = {
 
 export type PhysicsDataSources = {
   crush_depth?: "assessor_measured" | "llm_extracted" | "vision_estimated" | "not_available";
-  v1_speed?: "stationary_override" | "llm_extracted" | "keyword_inferred";
+  v1_speed?: "stationary_override" | "llm_extracted" | "keyword_inferred" | "ais_measured" | "claimant_stated";
   v2_speed?: "stationary_override" | "llm_extracted" | "keyword_inferred";
   approach_angle?: "assessor_measured" | "llm_extracted" | "keyword_inferred";
   v1_vehicle?: "llm_extracted" | "keyword_inferred";
@@ -103,6 +112,132 @@ export type PhysicsReconstruction = {
   impact_zone_v1_detected_part?: string | null;
   measurement_flags?: string[];
   has_measurement_discrepancy?: boolean;
+  simulation_video_path?: string | null;
+  // Marine Cargo only -- real temperature-log readings + the safe-range
+  // band the verdict was computed from. Nothing moves in a temperature
+  // excursion, so this is the chart the frontend renders instead of a
+  // motion animation for claim_category === "marine_cargo".
+  temperature_chart?: {
+    commodity: string;
+    safe_min_c: number | null;
+    safe_max_c: number | null;
+    readings: { timestamp: string; temperature_c: number }[];
+    excursion_windows: { start: string; end: string }[];
+  } | null;
+
+  // Marine Hull only -- the vessel-mass assumption actually used to compute
+  // delta-V/impact energy, surfaced as a labeled input rather than a hidden
+  // variable, so an analyst can sanity-check it against the vessel's real
+  // displacement (see vessel_registry.py).
+  mass_breakdown?: {
+    vessel_class: string;
+    hull_material: string;
+    displacement_kg: number;
+    added_mass_coefficient: number;
+    effective_mass_kg: number;
+  } | null;
+
+  // Marine Hull only -- how far the AIS/GPS sample actually used sits from
+  // the claimed incident time (and where), so a reviewer can judge whether
+  // it genuinely represents the moment of the incident.
+  ais_correlation?: {
+    ais_timestamp: string | null;
+    incident_datetime: string | null;
+    time_delta_minutes: number | null;
+    ais_lat: string | null;
+    ais_lon: string | null;
+    representative: boolean;
+  } | null;
+
+  // Marine Hull only -- which reconstruction figures were genuinely
+  // computed for this claim vs. structurally not applicable (e.g. no
+  // second vessel reported), each with the reason -- so the UI can show an
+  // honest "unavailable" instead of a falsely-precise 0.0.
+  reconstruction_applicability?: {
+    delta_v?: { available: boolean; reason: string | null; not_applicable?: boolean };
+    impact_angle?: { available: boolean; reason: string | null; not_applicable?: boolean };
+    impact_force?: { available: boolean; reason: string | null; not_applicable?: boolean };
+    contact_energy?: { available: boolean; reason: string | null; not_applicable?: boolean };
+  } | null;
+
+  // Marine Hull only (marine_physics_engine.py) -- findings and figures in
+  // a form the report can lay out directly.
+  checks?: MarineCheck[] | null;
+  key_figures?: MarineFigure[] | null;
+  vessel_profile?: MarineVesselProfile | null;
+  scene?: MarineSceneData | null;
+  // How the incident most plausibly unfolded (marine_scenario.py), staged
+  // around the physics above; every element tagged stated/photo/inferred.
+  scenario?: MarineScenario | null;
+};
+
+export type MarineCheck = {
+  id: string;
+  label: string;
+  status: "pass" | "flag" | "info" | "missing";
+  detail: string;
+  severity?: "low" | "medium" | "high" | "critical" | null;
+};
+
+export type MarineFigure = {
+  id: string;
+  label: string;
+  value: string;
+  basis: "measured" | "stated" | "calculated" | "estimate" | "assumption";
+  sub?: string | null;
+};
+
+export type MarineVesselProfile = {
+  vessel_class: string;
+  hull_material: string;
+  length_overall_m: number;
+  beam_m: number;
+  draft_m: number;
+  displacement_kg: number;
+  effective_mass_kg: number;
+  energy_band_j: [number, number];
+};
+
+export type MarineSceneData = {
+  kind: "contact" | "grounding" | "collision" | "none";
+  heading_deg?: number | null;
+  speed_kn?: number;
+  stated_speed_kn?: number;
+  speed_source?: string;
+  point_of_impact?: string | null;
+  damage_location?: string | null;
+  water_depth_m?: number | null;
+  energy_j?: number;
+  other_vessel?: {
+    vessel_class: string;
+    length_overall_m: number;
+    beam_m: number;
+    heading_deg: number | null;
+    speed_kn: number;
+  } | null;
+};
+
+export type ScenarioBasis = "stated" | "photo" | "inferred";
+
+export type MarineScenario = {
+  setting: string;
+  structure: { type: string; material: string; basis: ScenarioBasis };
+  vessel: { type: string; basis: ScenarioBasis };
+  approach: { maneuver: string; angle_to_structure_deg: number; basis: ScenarioBasis };
+  conditions: { time_of_day: "day" | "dusk" | "night"; visibility: "good" | "reduced" | "poor"; sea: string; basis: ScenarioBasis };
+  factors: {
+    type: string;
+    side: "port" | "starboard" | "ahead" | "astern" | null;
+    side_basis?: ScenarioBasis | null;
+    strength: "light" | "moderate" | "strong";
+    basis: ScenarioBasis;
+    caption: string;
+  }[];
+  sequence: { phase: "approach" | "cause" | "contact" | "aftermath"; caption: string; basis: ScenarioBasis }[];
+  aftermath: { took_on_water: boolean; towed: boolean; secured_alongside: boolean };
+  damage: { area: string; height: "above_waterline" | "at_waterline" | "below_waterline"; summary: string; basis: ScenarioBasis };
+  source: "narrative_photo_intake" | "intake_only";
+  photo_summary?: string;
 };
 
 export type VehicleBodyType =

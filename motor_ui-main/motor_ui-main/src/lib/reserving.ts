@@ -15,7 +15,7 @@ export const kes = (minor: number | null | undefined, opts: { compact?: boolean 
   const v = (minor || 0) / 100;
   if (opts.compact && Math.abs(v) >= 1_000_000) return `KES ${(v / 1_000_000).toFixed(2)}m`;
   if (opts.compact && Math.abs(v) >= 10_000) return `KES ${(v / 1_000).toFixed(0)}k`;
-  return `KES ${v.toLocaleString("en-KE", { minimumFractionDigits: Math.abs(v) < 1000 && v % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
+  return `KES ${v.toLocaleString("en-KE", { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
 };
 export const pct = (r: number | null | undefined, digits = 0) => (r == null ? "–" : `${(r * 100).toFixed(digits)}%`);
 

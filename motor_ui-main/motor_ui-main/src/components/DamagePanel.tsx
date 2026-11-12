@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { DamageDetection, DamageZone, saveDamageDecision, BASE_URL } from "@/lib/api";
+import { DamageDetection, DamageZone, PhotoVehicle, saveDamageDecision, BASE_URL } from "@/lib/api";
 
 /**
  * AI-powered vehicle damage detection: draws the trained CV model's
@@ -32,6 +32,15 @@ type Row = {
   bboxNormalized: number[] | null; // [x1,y1,x2,y2] as 0-1 fractions
   bboxPixels: number[] | null;     // [x1,y1,x2,y2] in original image pixels (YOLO only)
   polygonPixels: number[][] | null;
+  vehicleIndex: number | null;
+  needsConfirmation: boolean;
+  corroborated: boolean;
+};
+
+const FACING_LABEL: Record<string, string> = {
+  front: "front facing camera",
+  rear: "rear facing camera",
+  side: "side view",
 };
 
 export default function DamagePanel({
@@ -40,6 +49,9 @@ export default function DamagePanel({
   filename,
   detections,
   damageZones,
+  unverifiedZones,
+  vehicles,
+  collisionSummary,
   assessorId,
   existingDecisions,
   onDecided,
@@ -50,6 +62,9 @@ export default function DamagePanel({
   filename: string;
   detections: DamageDetection[];
   damageZones?: DamageZone[];
+  unverifiedZones?: DamageZone[];
+  vehicles?: PhotoVehicle[];
+  collisionSummary?: string | null;
   assessorId: string;
   existingDecisions: Record<number, string>;
   onDecided?: () => void;
@@ -66,6 +81,14 @@ export default function DamagePanel({
   const [decisions, setDecisions] = useState<Record<number, string>>(existingDecisions);
   const [error, setError] = useState("");
 
+  // A scan finding backed by a detection already listed under the same part
+  // name is the same damage -- show it once, on the detection's row.
+  const isDuplicateOfDetection = (zone: DamageZone) =>
+    zone.detection_index != null && detections?.[zone.detection_index]?.component === zone.part;
+  const confirmedDetections = new Set(
+    (damageZones || []).filter(isDuplicateOfDetection).map((z) => z.detection_index as number),
+  );
+
   const rows: Row[] = [
     ...(detections || []).map((det, i): Row => ({
       key: `yolo-${i}`,
@@ -80,8 +103,11 @@ export default function DamagePanel({
       bboxNormalized: null,
       bboxPixels: det.bbox,
       polygonPixels: det.polygon || null,
+      vehicleIndex: det.vehicle_index ?? null,
+      needsConfirmation: false,
+      corroborated: confirmedDetections.has(i),
     })),
-    ...(damageZones || []).map((zone, i): Row => ({
+    ...(damageZones || []).flatMap((zone, i): Row[] => isDuplicateOfDetection(zone) ? [] : [{
       key: `scan-${i}`,
       decisionIndex: ZONE_INDEX_OFFSET + i,
       component: zone.part,
@@ -94,8 +120,13 @@ export default function DamagePanel({
       bboxNormalized: zone.bbox_normalized,
       bboxPixels: null,
       polygonPixels: null,
-    })),
+      vehicleIndex: zone.vehicle_index ?? null,
+      needsConfirmation: !!zone.needs_confirmation,
+      corroborated: !!zone.corroborated_by_detector,
+    }]),
   ];
+  const multiVehicle = (vehicles?.length ?? 0) > 1;
+  const vehicleTag = (row: Row) => (multiVehicle && row.vehicleIndex ? `V${row.vehicleIndex} · ` : "");
 
   const handleDecide = async (row: Row, decision: "repair" | "replace") => {
     setSavingKey(row.key);
@@ -129,6 +160,41 @@ export default function DamagePanel({
 
   return (
     <div className="space-y-4">
+      {(collisionSummary || (vehicles && vehicles.length > 0)) && (
+        <div className="rounded-xl border bg-muted/30 p-3 space-y-2">
+          {collisionSummary && (
+            <div>
+              <p className="text-[10px] font-black uppercase text-muted-foreground">
+                AI photo summary <span className="normal-case font-semibold">· check against the photo; not a liability finding</span>
+              </p>
+              <p className="text-xs text-foreground leading-snug mt-1">{collisionSummary}</p>
+            </div>
+          )}
+          {vehicles && vehicles.length > 0 && (
+            <ul className="text-xs space-y-1">
+              {vehicles.map((v) => (
+                <li key={v.index} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="inline-flex items-center justify-center rounded bg-foreground/80 text-background text-[10px] font-black px-1.5">
+                    V{v.index}
+                  </span>
+                  <span className="font-semibold capitalize">{v.description}</span>
+                  <span className="text-muted-foreground">{FACING_LABEL[v.facing] ?? ""}</span>
+                  <span className="text-muted-foreground">·</span>
+                  {v.plate ? (
+                    <span>
+                      Plate <span className="font-mono font-bold">{v.plate}</span>
+                      <span className="text-[10px] text-muted-foreground"> (read from photo)</span>
+                    </span>
+                  ) : (
+                    <span className="text-muted-foreground italic">Plate not readable</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       <div className="relative inline-block max-w-full border rounded-xl overflow-hidden bg-black/5">
         <img
           ref={imgRef}
@@ -226,7 +292,7 @@ export default function DamagePanel({
                 onMouseEnter={() => setHoveredKey(row.key)}
                 onMouseLeave={() => setHoveredKey((h) => (h === row.key ? null : h))}
               >
-                {row.component}
+                {vehicleTag(row)}{row.component}
               </span>
             </div>
           );
@@ -240,7 +306,7 @@ export default function DamagePanel({
         </span>
         <span className="flex items-center gap-1.5">
           <span className="inline-block w-4 h-2.5 border-2 border-dashed border-foreground/60 rounded-sm" />
-          Whole-photo scan (approximate position)
+          Vehicle scan (approximate position)
         </span>
       </div>
 
@@ -272,8 +338,24 @@ export default function DamagePanel({
                     >
                       {rowIndex + 1}
                     </span>
-                    {row.component}
-                    {row.source === "scan" && (
+                    {vehicleTag(row)}{row.component}
+                    {row.source === "scan" && row.needsConfirmation && (
+                      <span
+                        className="ml-1.5 inline-block rounded bg-amber-500/15 text-amber-700 text-[8px] font-black uppercase px-1.5 py-0.5 align-middle"
+                        title="Only the vision scan flagged this; the trained damage detector did not find matching damage here. Check the photo before relying on it."
+                      >
+                        Needs confirmation
+                      </span>
+                    )}
+                    {row.corroborated && (
+                      <span
+                        className="ml-1.5 inline-block rounded bg-emerald-500/15 text-emerald-700 text-[8px] font-black uppercase px-1.5 py-0.5 align-middle"
+                        title="The vision scan and the trained damage detector both found damage here"
+                      >
+                        Confirmed
+                      </span>
+                    )}
+                    {row.source === "scan" && !row.needsConfirmation && !row.corroborated && (
                       <span className="ml-1.5 text-[8px] font-bold uppercase text-muted-foreground align-middle" title="Found via whole-photo scan, not the trained detector">
                         (scan)
                       </span>
@@ -338,6 +420,15 @@ export default function DamagePanel({
           </tbody>
         </table>
       </div>
+      {unverifiedZones && unverifiedZones.length > 0 && (
+        <p className="text-[11px] text-muted-foreground">
+          <span className="font-bold">Not listed:</span> possible glass damage the damage detector did not find —{" "}
+          {unverifiedZones
+            .map((z) => `${multiVehicle && z.vehicle_index ? `V${z.vehicle_index} · ` : ""}${z.part}`)
+            .join(", ")}
+          . Glass reflections are often misread as cracks; check the photo.
+        </p>
+      )}
       {error && <p className="text-xs text-destructive font-semibold">{error}</p>}
     </div>
   );

@@ -476,7 +476,9 @@ class CrashReconstructionEngine:
             })
             consistency_score -= {"high": 30.0, "critical": 50.0}.get(severity, 10.0)
 
-        if m1 > 0 and m2 > 0:
+        # A fixed barrier/pillar is modelled as an enormous mass: that is not a "heavy vehicle" being hit at low
+        # speed, so the mass-ratio check only applies to two real vehicles.
+        if m1 > 0 and m2 > 0 and v2_body_type != "fixed_object":
             mass_ratio = max(m1, m2) / min(m1, m2)
             if mass_ratio > 4.0 and v1_stated_speed_kmh < 20:
                 inconsistencies.append({

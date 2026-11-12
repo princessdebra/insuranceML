@@ -1,5 +1,8 @@
-import { ReactNode, useState } from "react";
+import { ReactNode, useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
+import NotificationBell from "@/components/hub/NotificationBell";
+import { useOptionalHub } from "@/components/hub/HubProvider";
+import { listThreads } from "@/lib/hub";
 
 interface AnalystLayoutProps {
   children: ReactNode;
@@ -13,6 +16,8 @@ const navItems = [
   { label: "Upload Claim Form", icon: "document_scanner", path: "/analyst/upload-claim-form" },
   { label: "File a Marine Claim", icon: "anchor", path: "/analyst/file-marine-claim" },
   { label: "All Claims", icon: "list_alt", path: "/analyst/claims" },
+  { label: "Messages", icon: "forum", path: "/analyst/messages" },
+  { label: "Claims Reserving", icon: "account_balance", path: "/analyst/reserving" },
   { label: "Settings", icon: "tune", path: "/analyst/settings" },
 ];
 
@@ -22,6 +27,14 @@ export default function AnalystLayout({ children, analystName, analystId }: Anal
   const name = analystName || localStorage.getItem("analystName") || "Claims Analyst";
   const id = analystId || localStorage.getItem("analystId") || "";
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const hub = useOptionalHub();
+  const [chatUnread, setChatUnread] = useState(0);
+  useEffect(() => {
+    if (!id) return;
+    const load = () => listThreads("analyst", id).then((r) => setChatUnread(r.threads.reduce((n, t) => n + t.unread, 0))).catch(() => undefined);
+    load();
+    return hub?.subscribe((ev) => { if (ev.type === "message" || ev.type === "read") load(); });
+  }, [id, hub, location.pathname]);
 
   return (
     <div className="flex h-screen w-full overflow-hidden bg-background">
@@ -40,8 +53,8 @@ export default function AnalystLayout({ children, analystName, analystId }: Anal
           md:static md:translate-x-0
           ${mobileMenuOpen ? "translate-x-0" : "-translate-x-full"}`}
       >
-        <div className="p-6">
-          <div className="flex items-center gap-3 mb-8">
+        <div className="p-6 pb-2 flex-1 min-h-0 overflow-y-auto">
+          <div className="flex items-center gap-3 mb-6">
             <div className="w-10 h-10 bg-primary rounded-lg flex items-center justify-center text-primary-foreground">
               <span className="material-symbols-outlined">shield</span>
             </div>
@@ -50,7 +63,7 @@ export default function AnalystLayout({ children, analystName, analystId }: Anal
               <span className="text-[10px] text-muted-foreground">Analyst Desk</span>
             </div>
           </div>
-          <div className="flex items-center gap-3 p-3 bg-background rounded-xl mb-8">
+          <div className="flex items-center gap-3 p-3 bg-background rounded-xl mb-5">
             <div className="size-10 rounded-full bg-primary/20 flex items-center justify-center text-primary font-bold text-xs">
               {name.split(" ").map(n => n[0]).join("")}
             </div>
@@ -61,7 +74,7 @@ export default function AnalystLayout({ children, analystName, analystId }: Anal
           </div>
           <nav className="space-y-1">
             {navItems.map((item) => {
-              const isActive = location.pathname === item.path;
+              const isActive = location.pathname === item.path || (item.path === "/analyst/messages" && location.pathname.startsWith("/analyst/messages"));
               return (
                 <Link
                   key={item.label}
@@ -74,13 +87,16 @@ export default function AnalystLayout({ children, analystName, analystId }: Anal
                   }`}
                 >
                   <span className="material-symbols-outlined text-xl">{item.icon}</span>
-                  <span className="text-sm font-medium">{item.label}</span>
+                  <span className="text-sm font-medium flex-1">{item.label}</span>
+                  {item.label === "Messages" && chatUnread > 0 && (
+                    <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-primary text-primary-foreground text-[10px] font-black flex items-center justify-center">{chatUnread}</span>
+                  )}
                 </Link>
               );
             })}
           </nav>
         </div>
-        <div className="mt-auto p-6 pt-0">
+        <div className="shrink-0 border-t border-border p-4">
           <button
             onClick={() => {
               localStorage.removeItem("analystId");
@@ -122,10 +138,7 @@ export default function AnalystLayout({ children, analystName, analystId }: Anal
               <span className="material-symbols-outlined text-[18px]">add_call</span>
               <span className="hidden sm:inline">File New Claim</span>
             </Link>
-            <button className="relative text-muted-foreground hover:text-primary transition-colors">
-              <span className="material-symbols-outlined">notifications</span>
-              <span className="absolute top-0 right-0 size-2 bg-destructive rounded-full border-2 border-card"></span>
-            </button>
+            <NotificationBell />
           </div>
         </header>
         {children}

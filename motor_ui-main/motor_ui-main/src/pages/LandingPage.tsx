@@ -5,6 +5,9 @@ const PORTAL_LINKS = [
   { to: "/member/login", label: "Member Login" },
   { to: "/assessor/login", label: "Assessor Login" },
   { to: "/analyst/login", label: "Analyst Desk" },
+  { to: "/repair-shop/login", label: "Repair Shop" },
+  { to: "/siu/login", label: "SIU" },
+  { to: "/actuary/login", label: "Reserving" },
   { to: "/admin/login", label: "Admin" },
 ];
 

@@ -158,6 +158,7 @@ def generate_vision(
     json_mode: bool = False,
     timeout: int = 60,
     retries: int = 3,
+    temperature: Optional[float] = None,
 ) -> str:
     """Vision call via qwen2.5-vl-7b. The gateway allows max 2 images per
     request -- callers passing more get only the first 2, logged loudly
@@ -183,6 +184,8 @@ def generate_vision(
         )
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        if temperature is not None:
+            kwargs["temperature"] = temperature
         resp = client.chat.completions.create(**kwargs)
         out = resp.choices[0].message.content
         if not out:

@@ -6,7 +6,14 @@ import { TelemetryFrame, SimEvent, SimulationTimeline } from "./types";
 // consumer (canvas, HUD, timeline) goes through this so the browser view
 // and the exported MP4 are reading the same real data the same way.
 
-export type InterpState = { x: number; y: number; velocityKmh: number };
+export type InterpState = { x: number; y: number; velocityKmh: number; headingRad: number | null };
+
+function lerpAngleDeg(t: number, t0: number, t1: number, a0: number, a1: number): number {
+  if (t1 === t0) return a0;
+  let d = ((a1 - a0 + 540) % 360) - 180;
+  return a0 + d * ((t - t0) / (t1 - t0));
+}
+const rad = (f: TelemetryFrame) => (f.heading_deg == null ? null : (f.heading_deg * Math.PI) / 180);
 
 function lerp(t: number, t0: number, t1: number, v0: number, v1: number): number {
   if (t1 === t0) return v0;
@@ -17,14 +24,14 @@ function lerp(t: number, t0: number, t1: number, v0: number, v1: number): number
 /** Linear interpolation over a sorted telemetry array, matching numpy.interp
  * (clamps to the first/last value outside the array's time range). */
 export function interpState(tQuery: number, telemetry: TelemetryFrame[]): InterpState {
-  if (!telemetry || telemetry.length === 0) return { x: 0, y: 0, velocityKmh: 0 };
+  if (!telemetry || telemetry.length === 0) return { x: 0, y: 0, velocityKmh: 0, headingRad: null };
   if (tQuery <= telemetry[0].time_sec) {
     const f = telemetry[0];
-    return { x: f.position[0], y: f.position[1], velocityKmh: f.velocity_kmh };
+    return { x: f.position[0], y: f.position[1], velocityKmh: f.velocity_kmh, headingRad: rad(f) };
   }
   const last = telemetry[telemetry.length - 1];
   if (tQuery >= last.time_sec) {
-    return { x: last.position[0], y: last.position[1], velocityKmh: last.velocity_kmh };
+    return { x: last.position[0], y: last.position[1], velocityKmh: last.velocity_kmh, headingRad: rad(last) };
   }
   // telemetry is generated at a fixed timestep, so a linear scan is cheap
   // (dozens of frames) and keeps this a faithful analog of np.interp
@@ -37,10 +44,24 @@ export function interpState(tQuery: number, telemetry: TelemetryFrame[]): Interp
         x: lerp(tQuery, a.time_sec, b.time_sec, a.position[0], b.position[0]),
         y: lerp(tQuery, a.time_sec, b.time_sec, a.position[1], b.position[1]),
         velocityKmh: lerp(tQuery, a.time_sec, b.time_sec, a.velocity_kmh, b.velocity_kmh),
+        headingRad: a.heading_deg == null || b.heading_deg == null ? null
+          : (lerpAngleDeg(tQuery, a.time_sec, b.time_sec, a.heading_deg, b.heading_deg) * Math.PI) / 180,
       };
     }
   }
-  return { x: last.position[0], y: last.position[1], velocityKmh: last.velocity_kmh };
+  return { x: last.position[0], y: last.position[1], velocityKmh: last.velocity_kmh, headingRad: rad(last) };
+}
+
+/** The rigid-body model emits a north-up world (y up, counter-clockwise headings); the canvas draws with
+ * screen y pointing down, so mirror y and the heading sign once, here, instead of in every draw call. */
+export function toCanvasFrame(timeline: SimulationTimeline): SimulationTimeline {
+  if (timeline.simulation_metadata?.impact_model !== "rigid_body_offset_v1") return timeline;
+  const flip = (f: TelemetryFrame): TelemetryFrame => ({
+    ...f,
+    position: [f.position[0], -f.position[1], f.position[2]],
+    heading_deg: f.heading_deg == null ? undefined : -f.heading_deg,
+  });
+  return { ...timeline, v1_insured_telemetry: timeline.v1_insured_telemetry.map(flip), v2_third_party_telemetry: timeline.v2_third_party_telemetry.map(flip) };
 }
 
 export function telemetryBounds(timeline: SimulationTimeline) {

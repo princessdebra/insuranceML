@@ -255,6 +255,17 @@ class DatabaseManager:
             # '["estimated_cost"]') -- set when an analyst's claim-form
             # upload notifies the member, cleared field-by-field as they
             # answer via update_claim_member_fields().
+            # 1 while an analyst-filed claim is waiting for the member to supply the missing details and
+            # photos; the AI analysis only starts once that is done (see routes._maybe_start_deferred_analysis).
+            try:
+                cursor.execute('ALTER TABLE claims ADD COLUMN analysis_deferred INTEGER DEFAULT 0')
+                conn.commit()
+                logger.info("Added analysis_deferred column to claims")
+            except sqlite3.OperationalError as e:
+                msg = str(e).lower()
+                if "duplicate column" not in msg and "no such table" not in msg:
+                    raise
+
             try:
                 cursor.execute('ALTER TABLE claims ADD COLUMN pending_member_fields TEXT')
                 conn.commit()
@@ -505,6 +516,51 @@ class DatabaseManager:
                     FOREIGN KEY (claim_id) REFERENCES claims(claim_id)
                 )
             ''')
+
+            # Named navigation zones for Marine Hull's BR-LOC-004 geographic-
+            # scope check. polygon_geojson is a JSON list of [lon, lat] pairs
+            # tracing an illustrative boundary for the named zone -- NOT
+            # survey-grade hydrographic/GIS data (no licensed chart data is
+            # available to this system), coarse enough to be honest about
+            # that while still being a real point-in-polygon test rather
+            # than an exact-string match. Upgrades the geographic-scope
+            # check from "does the claimant's typed zone name match the
+            # policy's" to "does the incident's actual position, when one is
+            # available, fall inside the vessel's permitted zone" -- see
+            # business_rules.py's _rule_geographic_scope.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS navigation_zones (
+                    zone_name TEXT PRIMARY KEY,
+                    polygon_geojson TEXT NOT NULL,
+                    description TEXT
+                )
+            ''')
+            cursor.execute("SELECT COUNT(*) as cnt FROM navigation_zones")
+            if cursor.fetchone()["cnt"] == 0:
+                import json as _json
+                cursor.executemany(
+                    "INSERT INTO navigation_zones (zone_name, polygon_geojson, description) VALUES (?, ?, ?)",
+                    [
+                        (
+                            "Kenyan coastal waters",
+                            _json.dumps([
+                                [39.0, -4.7], [39.3, -4.4], [39.7, -3.9], [40.1, -3.2],
+                                [40.6, -2.5], [41.0, -2.0], [41.5, -1.6], [42.3, -1.6],
+                                [42.3, -4.9], [39.0, -4.7],
+                            ]),
+                            "Illustrative coastal strip + nearshore buffer from the Tanzania border "
+                            "(Vanga) to the Somalia border (Kiunga) -- approximate, not survey-grade.",
+                        ),
+                        (
+                            "Lake Victoria",
+                            _json.dumps([
+                                [33.9, -1.5], [34.9, -1.5], [34.9, 0.6], [33.9, 0.6], [33.9, -1.5],
+                            ]),
+                            "Illustrative bounding box for Kenya's portion of Lake Victoria -- approximate.",
+                        ),
+                    ],
+                )
+                logger.info("Seeded navigation_zones with illustrative Kenyan coastal/Lake Victoria polygons")
 
             # New columns on the two pre-existing *_policy_details tables --
             # same guarded-ALTER pattern as the block below (duplicate-column
@@ -835,12 +891,35 @@ class DatabaseManager:
 
     MEMBER_EDITABLE_CLAIM_FIELDS = {"estimated_cost", "location", "narrative"}
 
+    # Marine/Goods-in-Transit structured intake fields -- these have no
+    # dedicated `claims` column, they live inside analysis_result's
+    # "incident_details" JSON (see service.py's analyze_multiparty_claim),
+    # so a member correcting one of these merges into that nested dict
+    # instead of an UPDATE ... SET. Kept in lockstep with
+    # AnalystMarineClaimForm.tsx's buildStructuredDetails() key names and
+    # routes.py's MEMBER_FIELD_LABELS.
+    MEMBER_EDITABLE_INCIDENT_FIELDS = {
+        "loss_type", "vessel_id", "navigation_zone", "vessel_speed_knots", "vessel_heading",
+        "sea_state", "other_vessel_involved", "other_vessel_details", "other_vessel_speed_knots",
+        "other_vessel_heading", "point_of_impact", "water_depth_m", "tide_state", "damage_location",
+        "shipment_id", "vehicle_reg", "driver_name", "transporter_name",
+        "vehicle_speed_kmh", "road_conditions", "other_vehicle_involved", "overturn_cause",
+    }
+
     def update_claim_member_fields(self, claim_id: str, member_id: str, fields: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Member answers questions the paper claim form left blank (e.g.
-        Estimated Repair Cost). Restricted to MEMBER_EDITABLE_CLAIM_FIELDS --
-        the same columns notify_member_to_add_photos can flag as pending --
-        so this can't be used to rewrite arbitrary claim state.
+        Member answers questions the paper claim form left blank -- either a
+        flat `claims` column (Motor's estimated_cost/location/narrative) or,
+        for Marine/GIT, a key inside analysis_result.incident_details
+        (vessel speed, loss type, heading, etc., which have no dedicated
+        column). Restricted to the two known field sets above, so this can't
+        be used to rewrite arbitrary claim state.
+
+        incident_details_original (the immutable snapshot analyze_multiparty_
+        claim sets at first analysis) is never touched here -- only
+        incident_details, the live/current value -- so a reviewer can always
+        compare what was first submitted (or what OCR/the analyst originally
+        read off a paper form) against whatever the member later corrects.
         """
         claim = self.get_claim(claim_id)
         if not claim:
@@ -848,30 +927,57 @@ class DatabaseManager:
         if claim.get("member_id") != member_id:
             raise PermissionError("This claim does not belong to you")
 
-        updates = {
+        flat_updates = {
             k: v for k, v in fields.items()
             if k in self.MEMBER_EDITABLE_CLAIM_FIELDS and v not in (None, "")
+        }
+        incident_updates = {
+            k: v for k, v in fields.items()
+            if k in self.MEMBER_EDITABLE_INCIDENT_FIELDS and v not in (None, "")
         }
 
         try:
             pending = json.loads(claim.get("pending_member_fields") or "[]")
         except (json.JSONDecodeError, TypeError):
             pending = []
-        remaining = [f for f in pending if f not in updates]
+        remaining = [f for f in pending if f not in flat_updates and f not in incident_updates]
 
-        if not updates:
+        if not flat_updates and not incident_updates:
             return {"updated": [], "pending_member_fields": remaining}
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            set_clause = ", ".join(f"{k} = ?" for k in updates)
-            cursor.execute(
-                f'UPDATE claims SET {set_clause}, pending_member_fields = ?, updated_at = CURRENT_TIMESTAMP WHERE claim_id = ?',
-                (*updates.values(), json.dumps(remaining), claim_id),
-            )
+
+            if incident_updates:
+                try:
+                    analysis = json.loads(claim.get("analysis_result") or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    analysis = {}
+                pre_edit_incident_details = dict(analysis.get("incident_details") or {})
+                # Fallback safety net only -- analyze_multiparty_claim
+                # already sets this on every analysis run, so it should
+                # already be present by the time a member can reach this
+                # endpoint at all.
+                if "incident_details_original" not in analysis:
+                    analysis["incident_details_original"] = pre_edit_incident_details
+                incident_details = dict(pre_edit_incident_details)
+                incident_details.update(incident_updates)
+                analysis["incident_details"] = incident_details
+                cursor.execute(
+                    'UPDATE claims SET analysis_result = ?, pending_member_fields = ?, updated_at = CURRENT_TIMESTAMP WHERE claim_id = ?',
+                    (json.dumps(analysis), json.dumps(remaining), claim_id),
+                )
+
+            if flat_updates:
+                set_clause = ", ".join(f"{k} = ?" for k in flat_updates)
+                cursor.execute(
+                    f'UPDATE claims SET {set_clause}, pending_member_fields = ?, updated_at = CURRENT_TIMESTAMP WHERE claim_id = ?',
+                    (*flat_updates.values(), json.dumps(remaining), claim_id),
+                )
+
             conn.commit()
 
-        return {"updated": list(updates.keys()), "pending_member_fields": remaining}
+        return {"updated": list(flat_updates.keys()) + list(incident_updates.keys()), "pending_member_fields": remaining}
 
     def list_claims(self, limit: int = 10, offset: int = 0, risk_level: Optional[str] = None) -> Dict[str, Any]:
         """List claims with pagination and filtering"""
@@ -1330,9 +1436,15 @@ class DatabaseManager:
         
         count = cursor.fetchone()[0]
         sequence = count + 1
-        
+        # count+1 alone collides as soon as any claim is deleted (the count
+        # drops but later IDs still exist), so step past IDs already taken.
+        while cursor.execute(
+            'SELECT 1 FROM claims WHERE claim_id = ?', (f"CLM-{current_year}-{sequence:06d}",)
+        ).fetchone():
+            sequence += 1
+
         claim_id = f"CLM-{current_year}-{sequence:06d}"
-        
+
         logger.info(f"Generated claim ID: {claim_id}")
         return claim_id
 
@@ -1410,10 +1522,12 @@ class DatabaseManager:
         conn: sqlite3.Connection,
         claim_id: str,
         incident_location: str,
-        claim_type: str
+        claim_type: str,
+        randomize: bool = False,
     ) -> Dict[str, Any]:
         """
-        Auto-assign best available assessor
+        Auto-assign best available assessor (or, with randomize=True, a random eligible one -- used
+        for claims an analyst files on a member's behalf)
         Returns: {assigned: bool, assessor_id: str, assessor_name: str}
         """
         
@@ -1458,7 +1572,27 @@ class DatabaseManager:
         ''', (*acceptable_specializations, f'%{city}%', claim_type, f'%{city}%'))
 
         assessor = cursor.fetchone()
-        
+
+        if randomize:
+            # Any assessor who can take the claim: same eligibility as above, chosen at random; if nobody
+            # matches on specialization/location, any active assessor with capacity, then any active one.
+            cursor.execute(f'''
+                SELECT assessor_id, name, current_workload, rating, location, specialization
+                FROM assessors
+                WHERE active_status = 1 AND specialization IN ({placeholders})
+                  AND (location LIKE ? OR location LIKE '%Nairobi%') AND current_workload < max_workload
+                ORDER BY RANDOM() LIMIT 1
+            ''', (*acceptable_specializations, f'%{city}%'))
+            assessor = cursor.fetchone()
+            if not assessor:
+                cursor.execute("SELECT assessor_id, name, current_workload, rating, location, specialization FROM assessors "
+                               "WHERE active_status = 1 AND current_workload < max_workload ORDER BY RANDOM() LIMIT 1")
+                assessor = cursor.fetchone()
+            if not assessor:
+                cursor.execute("SELECT assessor_id, name, current_workload, rating, location, specialization FROM assessors "
+                               "WHERE active_status = 1 ORDER BY RANDOM() LIMIT 1")
+                assessor = cursor.fetchone()
+
         if not assessor:
             logger.warning(f"No available assessors for {claim_type} in {city}")
             return {
@@ -1966,6 +2100,25 @@ class DatabaseManager:
             logger.error(f"Error storing tracking data {filename}: {str(e)}")
             raise
 
+    def get_navigation_zone_polygon(self, zone_name: str) -> Optional[List[List[float]]]:
+        """Returns the illustrative [lon, lat] polygon for a named navigation
+        zone, or None if the name isn't seeded -- callers must fall back to
+        the exact-string comparison when this returns None (business_rules.py's
+        _rule_geographic_scope does exactly that)."""
+        if not zone_name:
+            return None
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT polygon_geojson FROM navigation_zones WHERE zone_name = ?", (zone_name,))
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                return json.loads(row["polygon_geojson"])
+        except Exception as e:
+            logger.error(f"Error fetching navigation zone polygon for '{zone_name}': {str(e)}")
+            return None
+
     def get_tracking_data_by_claim(self, claim_id: str, party: Optional[str] = None) -> List[Dict]:
         """Retrieve tracking-data records (without the raw file bytes) for a claim, optionally filtered by party."""
         try:
@@ -2342,6 +2495,48 @@ class DatabaseManager:
                 "location": "Kisumu",
                 "max_workload": 10,
                 "rating": 4.5
+            },
+            # Sub-type marine specialists -- ASS003 (generic "marine",
+            # Mombasa) still exists as the fallback _SPECIALIZATION_FALLBACKS
+            # matches on, but auto_assign_assessor's location match only
+            # ever succeeds against a real Kenyan city name in
+            # incident_location's first comma segment OR the universal
+            # "Nairobi" fallback -- test claims using non-Kenyan addresses
+            # (Cape Town, Kempton Park, etc.) never match Mombasa, so these
+            # are seeded in Nairobi specifically to actually be assignable
+            # against that test data, not left permanently "Pending assignment".
+            {
+                "assessor_id": "ASS009",
+                "name": "Amina Hassan",
+                "email": "a.hassan@assessors.co.ke",
+                "phone": "0711678901",
+                "license_number": "AKI-MHU-2024-009",
+                "specialization": "marine_hull",
+                "location": "Nairobi",
+                "max_workload": 10,
+                "rating": 4.8
+            },
+            {
+                "assessor_id": "ASS010",
+                "name": "Samuel Otieno",
+                "email": "s.otieno@assessors.co.ke",
+                "phone": "0722789012",
+                "license_number": "AKI-MCG-2024-010",
+                "specialization": "marine_cargo",
+                "location": "Nairobi",
+                "max_workload": 10,
+                "rating": 4.7
+            },
+            {
+                "assessor_id": "ASS011",
+                "name": "Lucy Wambui",
+                "email": "l.wambui@assessors.co.ke",
+                "phone": "0733890123",
+                "license_number": "AKI-GIT-2024-011",
+                "specialization": "goods_in_transit",
+                "location": "Nairobi",
+                "max_workload": 10,
+                "rating": 4.6
             }
         ]
         
@@ -2592,7 +2787,7 @@ class DatabaseManager:
                 cursor = conn.cursor()
                 cursor.execute('''
                     SELECT c.claim_id, c.member_id, c.location, c.estimated_cost,
-                           c.fraud_risk_score, c.risk_level, c.created_at,
+                           c.fraud_risk_score, c.risk_level, c.created_at, c.analysis_deferred,
                            m.name as member_name, m.phone as member_phone
                     FROM claims c
                     LEFT JOIN members m ON c.member_id = m.member_id

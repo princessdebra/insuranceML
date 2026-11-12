@@ -33,12 +33,23 @@ class PhotoAnomalySchema(BaseModel):
     # assessor confirm or override each one. Empty when no detections (or
     # for photos analyzed before this field existed).
     detections: List[Dict[str, Any]] = Field(default_factory=list)
-    # Whole-photo multi-zone scan (part_identifier.scan_all_damage_zones) --
-    # a broader vision-LLM pass that can name several distinct damaged parts
-    # per photo, complementing `detections` (which only covers regions the
-    # trained YOLO detector itself flagged). Approximate bounding boxes only
-    # (bbox_normalized, 0-1 fractions of image size), not real segmentation.
+    # Per-vehicle scan (part_identifier.analyze_vehicles_in_photo) -- a
+    # vision-LLM pass over each cropped vehicle that can name several damaged
+    # parts per photo, complementing `detections` (which only covers regions
+    # the trained YOLO detector itself flagged). Approximate bounding boxes
+    # only (bbox_normalized, 0-1 fractions of image size). Each zone carries
+    # vehicle_index and corroborated_by_detector / needs_confirmation.
     damage_zones: List[Dict[str, Any]] = Field(default_factory=list)
+    # Glass findings from the same scan that the damage detector didn't back
+    # (reflections are commonly misread as cracks) -- shown to the assessor
+    # as a note, left out of damage_zones, the summary and cost estimates.
+    unverified_damage_zones: List[Dict[str, Any]] = Field(default_factory=list)
+    # One entry per vehicle in the photo: index, description, facing,
+    # plate (as read from the photo, or None), bbox_normalized.
+    vehicles: List[Dict[str, Any]] = Field(default_factory=list)
+    # Short AI summary of the vehicles, plates and damage pattern -- never
+    # states fault; "consistent with" phrasing only.
+    collision_summary: Optional[str] = None
     # Visible location clues (signage, landmarks, setting) extracted from
     # photos classify_photo_purpose() ruled out as damage close-ups --
     # feeds business_rules.py's location_narrative_correlation rule, which

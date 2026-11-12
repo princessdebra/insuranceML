@@ -68,6 +68,14 @@ const SOURCE_METHODOLOGY: Record<string, { method: string; note: string }> = {
     method: "No source available",
     note: "Neither the narrative, an assessor measurement, nor photo evidence provided this value for this claim.",
   },
+  ais_measured: {
+    method: "AIS/GPS track (measured)",
+    note: "Taken from the vessel's own uploaded AIS/GPS track at the point nearest the reported incident time -- a real recorded position/speed, not something either party described. This overrides the claimant's stated figure the same way GPS telemetry overrides a stated speed for a Motor claim.",
+  },
+  claimant_stated_marine: {
+    method: "Claimant-confirmed at filing",
+    note: "The claimant directly answered this as a specific question when filing the claim. No AIS/GPS track was uploaded for this claim, so there is no independent measurement to cross-check it against -- treat it as self-reported.",
+  },
 };
 
 function buildSourceDetail(fieldLabel: string, source: string, value: string): CalculationDetail {
@@ -94,6 +102,7 @@ function SourceBadge({ source, fieldLabel, value, onOpen }: { source?: string; f
     vision_estimated: { label: "VISION ESTIMATE", className: "bg-violet-500/10 text-violet-600" },
     claimant_stated: { label: "STATED", className: "bg-primary/10 text-primary" },
     not_available: { label: "UNAVAILABLE", className: "bg-muted text-muted-foreground" },
+    ais_measured: { label: "AIS-MEASURED", className: "bg-primary/10 text-primary" },
   };
   const m = map[source] || { label: source.toUpperCase(), className: "bg-muted text-muted-foreground" };
   if (source === "not_available") {
@@ -146,23 +155,49 @@ export default function EvidencePanel({ physics }: { physics: PhysicsReconstruct
 
   const fmtN = (n?: number | null, suffix = "") => (n == null ? "Not available for this claim" : `${n.toLocaleString(undefined, { maximumFractionDigits: 1 })}${suffix}`);
 
-  const speedCalc = (vehicle: "V1" | "V2"): CalculationDetail => ({
-    title: `${vehicle} Physics-Derived Speed`,
-    formula: "v = √(2 × Ecrush / m)",
-    formulaNote: "The McHenry crush-energy method: energy absorbed by the vehicle's crumple zone is converted back to an equivalent pre-impact speed, using the vehicle's own crumple-zone stiffness constants (A, B) from the vehicle registry.",
-    steps: [
-      { label: "Crush energy absorbed (Ecrush)", value: fmtN(physics.crush_energy_j, " J") },
-      { label: "Vehicle mass (m)", value: "From vehicle registry (kerb weight + assumed occupant load)" },
-      { label: "Crumple-zone stiffness (A, B)", value: "From vehicle registry, by make/model/body type" },
-    ],
-    resultLabel: `${vehicle} physics-derived speed`,
-    resultValue: c?.[vehicle === "V1" ? "speed_v1_kmh" : "speed_v2_kmh"]?.reconstructed != null
-      ? `${c![vehicle === "V1" ? "speed_v1_kmh" : "speed_v2_kmh"]!.reconstructed} km/h`
-      : "—",
-    caveat: physics.crush_energy_j == null
-      ? "This claim's telemetry didn't carry a separate crush-energy breakdown, so the exact intermediate value isn't shown here -- the result itself is still computed by this formula server-side."
-      : undefined,
-  });
+  // Marine Hull has no crumple-zone/crush-depth dataset to invert a speed
+  // from (see marine_physics_engine.py's docstring on why the McHenry
+  // method was deliberately NOT ported over) -- its "physics-derived"
+  // speed is either a real AIS-track measurement (see the AIS-MEASURED
+  // badge below) or, absent a track, just the stated figure with no
+  // independent check at all. The formula card shown for this claim type
+  // must say that, not describe a car-crash formula that never ran.
+  const isMarineHull = physics.claim_category === "marine_hull";
+
+  const speedCalc = (vehicle: "V1" | "V2"): CalculationDetail => {
+    if (isMarineHull) {
+      const aisMeasured = vehicle === "V1" && ds?.v1_speed === "ais_measured";
+      return {
+        title: `${vehicle} Speed`,
+        formula: aisMeasured ? "Measured directly from the AIS/GPS track" : "No independent measurement available",
+        formulaNote: aisMeasured
+          ? "Taken from the vessel's own AIS/GPS track at the point nearest the reported incident time -- a real recorded speed, not derived from a formula. Vessels don't have a calibrated crush-energy dataset the way cars do (see vehicle_registry.py's methodology notes), so unlike Motor claims, this number isn't inverted from crush depth."
+          : "No AIS/GPS track was uploaded for this claim, so there is nothing to independently check the stated speed against. This is the claimant's own figure, not a calculated or measured value.",
+        steps: [],
+        resultLabel: `${vehicle} speed`,
+        resultValue: c?.[vehicle === "V1" ? "speed_v1_kmh" : "speed_v2_kmh"]?.reconstructed != null
+          ? `${c![vehicle === "V1" ? "speed_v1_kmh" : "speed_v2_kmh"]!.reconstructed} km/h`
+          : "—",
+      };
+    }
+    return {
+      title: `${vehicle} Physics-Derived Speed`,
+      formula: "v = √(2 × Ecrush / m)",
+      formulaNote: "The McHenry crush-energy method: energy absorbed by the vehicle's crumple zone is converted back to an equivalent pre-impact speed, using the vehicle's own crumple-zone stiffness constants (A, B) from the vehicle registry.",
+      steps: [
+        { label: "Crush energy absorbed (Ecrush)", value: fmtN(physics.crush_energy_j, " J") },
+        { label: "Vehicle mass (m)", value: "From vehicle registry (kerb weight + assumed occupant load)" },
+        { label: "Crumple-zone stiffness (A, B)", value: "From vehicle registry, by make/model/body type" },
+      ],
+      resultLabel: `${vehicle} physics-derived speed`,
+      resultValue: c?.[vehicle === "V1" ? "speed_v1_kmh" : "speed_v2_kmh"]?.reconstructed != null
+        ? `${c![vehicle === "V1" ? "speed_v1_kmh" : "speed_v2_kmh"]!.reconstructed} km/h`
+        : "—",
+      caveat: physics.crush_energy_j == null
+        ? "This claim's telemetry didn't carry a separate crush-energy breakdown, so the exact intermediate value isn't shown here -- the result itself is still computed by this formula server-side."
+        : undefined,
+    };
+  };
 
   const crushCalc = (): CalculationDetail => ({
     title: "Expected Crush Depth",
@@ -178,7 +213,18 @@ export default function EvidencePanel({ physics }: { physics: PhysicsReconstruct
     caveat: "Compared against the observed crush depth (measured, extracted, or vision-estimated) to flag whether the stated speed is physically consistent with the actual damage.",
   });
 
-  const deltaVCalc = (): CalculationDetail => ({
+  const deltaVCalc = (): CalculationDetail => isMarineHull ? {
+    title: "Delta-V (ΔV) -- Momentum Conservation",
+    formula: "Δv₁ = |v₁f − v₁ᵢ|, from conservation of momentum with restitution",
+    formulaNote: "Conservation of momentum, applied to the vessel's effective mass -- which includes a hydrodynamic added-mass correction (the water the hull must also accelerate along with itself).",
+    steps: [
+      { label: "V1 pre-impact speed", value: c?.speed_v1_kmh?.reconstructed != null ? `${c.speed_v1_kmh.reconstructed} km/h` : "—" },
+      { label: "V2 pre-impact speed", value: c?.speed_v2_kmh?.reconstructed != null ? `${c.speed_v2_kmh.reconstructed} km/h` : "—" },
+      { label: "V1 effective mass", value: "Displacement × hydrodynamic added-mass coefficient (vessel_registry.py)" },
+    ],
+    resultLabel: "ΔV",
+    resultValue: physics.delta_v_kmh != null ? `${physics.delta_v_kmh.toFixed(1)} km/h` : "—",
+  } : {
     title: "Delta-V (ΔV)",
     formula: "ΔV = |v(before) − v(after)|",
     formulaNote: "The change in each vehicle's velocity across the impact, taken directly from the simulated pre- and post-impact telemetry states.",
@@ -188,7 +234,7 @@ export default function EvidencePanel({ physics }: { physics: PhysicsReconstruct
     ],
     resultLabel: "ΔV",
     resultValue: physics.delta_v_kmh != null ? `${physics.delta_v_kmh.toFixed(1)} km/h` : "—",
-  });
+  };
 
   const impactForceCalc = (): CalculationDetail => ({
     title: "Impact Force" + (physics.impact_force_is_estimated ? " (Estimated)" : ""),
@@ -249,23 +295,55 @@ export default function EvidencePanel({ physics }: { physics: PhysicsReconstruct
         <p className="text-[9px] mt-2 opacity-60 italic">This score is a risk indicator, not proof of fraud -- final decisions remain with the claims team.</p>
       </div>
 
-      {/* Speed Analysis */}
-      {c?.speed_v1_kmh && (
+      {/* Speed Analysis -- superseded by SpeedVerificationPanel for Marine
+          Hull (side-by-side comparison, AIS timing, mass assumption, all
+          in one purpose-built panel shown above this one). */}
+      {!isMarineHull && c?.speed_v1_kmh && (
         <div className="rounded-2xl border border-border bg-card shadow-sm p-4">
           <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground mb-2">Speed Analysis</p>
-          <Row label="V1 stated" value={c.speed_v1_kmh.claimed != null ? `${c.speed_v1_kmh.claimed} km/h` : "—"} badge={<SourceBadge source={ds?.v1_speed} fieldLabel="V1 Stated Speed" value={c.speed_v1_kmh.claimed != null ? `${c.speed_v1_kmh.claimed} km/h` : "—"} onOpen={setCalc} />} />
-          <Row label="V1 physics-derived" value={c.speed_v1_kmh.reconstructed != null ? `${c.speed_v1_kmh.reconstructed} km/h` : "—"} badge={<CalcBadge label="CALCULATED" className="bg-violet-500/10 text-violet-600" onClick={() => setCalc(speedCalc("V1"))} />} status={speedStatus(c.speed_v1_kmh.delta)} />
+          <Row
+            label="V1 stated"
+            value={c.speed_v1_kmh.claimed != null ? `${c.speed_v1_kmh.claimed} km/h` : "—"}
+            badge={isMarineHull
+              ? <SourceBadge source="claimant_stated" fieldLabel="V1 Stated Speed" value={c.speed_v1_kmh.claimed != null ? `${c.speed_v1_kmh.claimed} km/h` : "—"} onOpen={setCalc} />
+              : <SourceBadge source={ds?.v1_speed} fieldLabel="V1 Stated Speed" value={c.speed_v1_kmh.claimed != null ? `${c.speed_v1_kmh.claimed} km/h` : "—"} onOpen={setCalc} />}
+          />
+          <Row
+            label={isMarineHull ? "V1 verified" : "V1 physics-derived"}
+            value={c.speed_v1_kmh.reconstructed != null ? `${c.speed_v1_kmh.reconstructed} km/h` : "—"}
+            badge={isMarineHull
+              ? (ds?.v1_speed === "ais_measured"
+                  ? <SourceBadge source="ais_measured" fieldLabel="V1 Verified Speed" value={c.speed_v1_kmh.reconstructed != null ? `${c.speed_v1_kmh.reconstructed} km/h` : "—"} onOpen={setCalc} />
+                  : <CalcBadge label="UNVERIFIED" className="bg-muted text-muted-foreground" onClick={() => setCalc(speedCalc("V1"))} />)
+              : <CalcBadge label="CALCULATED" className="bg-violet-500/10 text-violet-600" onClick={() => setCalc(speedCalc("V1"))} />}
+            status={isMarineHull && ds?.v1_speed !== "ais_measured" ? undefined : speedStatus(c.speed_v1_kmh.delta)}
+          />
           {c.speed_v2_kmh && (
             <>
-              <Row label="V2 stated" value={c.speed_v2_kmh.claimed != null ? `${c.speed_v2_kmh.claimed} km/h` : "—"} badge={<SourceBadge source={ds?.v2_speed} fieldLabel="V2 Stated Speed" value={c.speed_v2_kmh.claimed != null ? `${c.speed_v2_kmh.claimed} km/h` : "—"} onOpen={setCalc} />} />
-              <Row label="V2 physics-derived" value={c.speed_v2_kmh.reconstructed != null ? `${c.speed_v2_kmh.reconstructed} km/h` : "—"} badge={<CalcBadge label="CALCULATED" className="bg-violet-500/10 text-violet-600" onClick={() => setCalc(speedCalc("V2"))} />} />
+              <Row
+                label="V2 stated"
+                value={c.speed_v2_kmh.claimed != null ? `${c.speed_v2_kmh.claimed} km/h` : "—"}
+                badge={isMarineHull
+                  ? <SourceBadge source="claimant_stated" fieldLabel="V2 Stated Speed" value={c.speed_v2_kmh.claimed != null ? `${c.speed_v2_kmh.claimed} km/h` : "—"} onOpen={setCalc} />
+                  : <SourceBadge source={ds?.v2_speed} fieldLabel="V2 Stated Speed" value={c.speed_v2_kmh.claimed != null ? `${c.speed_v2_kmh.claimed} km/h` : "—"} onOpen={setCalc} />}
+              />
+              {!isMarineHull && (
+                <Row label="V2 physics-derived" value={c.speed_v2_kmh.reconstructed != null ? `${c.speed_v2_kmh.reconstructed} km/h` : "—"} badge={<CalcBadge label="CALCULATED" className="bg-violet-500/10 text-violet-600" onClick={() => setCalc(speedCalc("V2"))} />} />
+              )}
             </>
+          )}
+          {isMarineHull && (
+            <p className="text-[10px] text-muted-foreground italic mt-1.5">
+              {ds?.v1_speed === "ais_measured"
+                ? "V1's speed is a real AIS/GPS track measurement, not a formula-derived figure -- vessels have no calibrated crush-energy dataset the way cars do."
+                : "No AIS/GPS track was uploaded, so V1's speed could not be independently verified for this claim."}
+            </p>
           )}
         </div>
       )}
 
-      {/* Damage / Crush Analysis */}
-      {c?.crush_depth_mm && (
+      {/* Damage / Crush Analysis -- Motor only, no marine equivalent */}
+      {!isMarineHull && c?.crush_depth_mm && (
         <div className="rounded-2xl border border-border bg-card shadow-sm p-4">
           <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground mb-2">Damage / Crush Analysis</p>
           <Row label="Observed crush" value={c.crush_depth_mm.claimed != null ? `${c.crush_depth_mm.claimed} mm` : "—"} badge={<SourceBadge source={ds?.crush_depth} fieldLabel="Observed Crush Depth" value={c.crush_depth_mm.claimed != null ? `${c.crush_depth_mm.claimed} mm` : "—"} onOpen={setCalc} />} />
@@ -274,7 +352,9 @@ export default function EvidencePanel({ physics }: { physics: PhysicsReconstruct
         </div>
       )}
 
-      {/* Impact Analysis */}
+      {/* Impact Analysis -- superseded by SpeedVerificationPanel's own
+          honest-unavailable-state figures for Marine Hull. */}
+      {!isMarineHull && (
       <div className="rounded-2xl border border-border bg-card shadow-sm p-4">
         <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground mb-2">Impact Analysis</p>
         <Row label="Impact angle" value={c?.approach_angle_deg != null ? `${Math.round(c.approach_angle_deg)}°` : "—"} badge={<SourceBadge source={ds?.approach_angle} fieldLabel="Impact Angle" value={c?.approach_angle_deg != null ? `${Math.round(c.approach_angle_deg)}°` : "—"} onOpen={setCalc} />} />
@@ -293,6 +373,7 @@ export default function EvidencePanel({ physics }: { physics: PhysicsReconstruct
           <p className="text-[10px] text-muted-foreground italic mt-1">Estimated from mass and ΔV using an assumed crash-pulse duration -- not measured from telemetry.</p>
         )}
       </div>
+      )}
 
       {/* Road Conditions -- only when the backend actually sent something */}
       {(physics.terrain_adjusted || physics.slope_adjustment_kmh != null) && (

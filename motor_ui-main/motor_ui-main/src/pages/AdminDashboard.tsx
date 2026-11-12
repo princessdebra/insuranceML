@@ -1,3 +1,4 @@
+import PremiumSelect from "@/components/PremiumSelect";
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import AdminLayout from "@/layouts/AdminLayout";
@@ -145,48 +146,60 @@ export default function AdminDashboard() {
               All Claims
             </h3>
             <div className="flex items-center gap-2 flex-wrap">
-              <select
+              <PremiumSelect
+                compact
+                searchable={false}
                 value={riskFilter}
-                onChange={(e) => { setRiskFilter(e.target.value); setPage(1); }}
-                className="px-3 py-2 border border-border rounded-full text-sm bg-background text-foreground focus:ring-2 focus:ring-primary/50 outline-none"
-              >
-                <option value="">All Risks</option>
-                <option value="low">Low Risk</option>
-                <option value="medium">Medium Risk</option>
-                <option value="high">High Risk</option>
-              </select>
+                onChange={(v) => { setRiskFilter(v); setPage(1); }}
+                minPanelWidth={190}
+                options={[
+                  { value: "", label: "All Risks" },
+                  { value: "low", label: "Low Risk" },
+                  { value: "medium", label: "Medium Risk" },
+                  { value: "high", label: "High Risk" },
+                ]}
+              />
 
-              <select
+              <PremiumSelect
+                compact
+                searchable={false}
                 value={decisionFilter}
-                onChange={(e) => { setDecisionFilter(e.target.value); setPage(1); }}
-                className="px-3 py-2 border border-border rounded-full text-sm bg-background text-foreground focus:ring-2 focus:ring-primary/50 outline-none"
-              >
-                <option value="">All Decisions</option>
-                <option value="APPROVE_CLAIM">Approve</option>
-                <option value="INVESTIGATE_FURTHER">Investigate Further</option>
-                <option value="DECLINE_CLAIM">Decline</option>
-              </select>
+                onChange={(v) => { setDecisionFilter(v); setPage(1); }}
+                minPanelWidth={190}
+                options={[
+                  { value: "", label: "All Decisions" },
+                  { value: "APPROVE_CLAIM", label: "Approve" },
+                  { value: "INVESTIGATE_FURTHER", label: "Investigate Further" },
+                  { value: "DECLINE_CLAIM", label: "Decline" },
+                ]}
+              />
 
-              <select
+              <PremiumSelect
+                compact
+                searchable={false}
                 value={verdictFilter}
-                onChange={(e) => { setVerdictFilter(e.target.value); setPage(1); }}
-                className="px-3 py-2 border border-border rounded-full text-sm bg-background text-foreground focus:ring-2 focus:ring-primary/50 outline-none"
-              >
-                <option value="">All Verdicts</option>
-                <option value="CONSISTENT">Consistent</option>
-                <option value="SUSPICIOUS">Suspicious</option>
-                <option value="INCONSISTENT">Inconsistent</option>
-              </select>
+                onChange={(v) => { setVerdictFilter(v); setPage(1); }}
+                minPanelWidth={190}
+                options={[
+                  { value: "", label: "All Verdicts" },
+                  { value: "CONSISTENT", label: "Consistent" },
+                  { value: "SUSPICIOUS", label: "Suspicious" },
+                  { value: "INCONSISTENT", label: "Inconsistent" },
+                ]}
+              />
 
-              <select
+              <PremiumSelect
+                compact
+                searchable={false}
                 value={sortBy}
-                onChange={(e) => setSortBy(e.target.value)}
-                className="px-3 py-2 border border-border rounded-full text-sm bg-background text-foreground focus:ring-2 focus:ring-primary/50 outline-none"
-              >
-                <option value="created_at">Date</option>
-                <option value="fraud_risk_score">Risk Score</option>
-                <option value="estimated_cost">Cost</option>
-              </select>
+                onChange={(v) => { setSortBy(v); }}
+                minPanelWidth={190}
+                options={[
+                  { value: "created_at", label: "Date" },
+                  { value: "fraud_risk_score", label: "Risk Score" },
+                  { value: "estimated_cost", label: "Cost" },
+                ]}
+              />
               <button
                 onClick={() => setSortOrder(sortOrder === "desc" ? "asc" : "desc")}
                 className="px-3 py-2 border border-border rounded-full text-sm font-medium flex items-center gap-1 hover:bg-muted transition-colors text-foreground"

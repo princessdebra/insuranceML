@@ -5,13 +5,14 @@
 // devserver and it survives every future api.ts upload.
 export const BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8010";
 
-export async function transcribeAudio(audioBlob: Blob, filename: string): Promise<{
+export async function transcribeAudio(audioBlob: Blob, filename: string, language: "en" | "sw" = "en"): Promise<{
   success: boolean;
   text?: string;
   error?: string;
 }> {
   const formData = new FormData();
   formData.append("audio", audioBlob, filename);
+  formData.append("language", language);
   const res = await fetch(`${BASE_URL}/api/analysis/speech-to-text`, {
     method: "POST",
     headers: { accept: "application/json" },
@@ -170,12 +171,29 @@ export type ExtractedIntakeFacts = {
   police_reported?: "Yes" | "No" | null;
   witnesses_present?: "Yes" | "No" | null;
   injuries_reported?: "Yes" | "No" | null;
+  // Only populated when assessNarrative() is called with full_extraction: true --
+  // i.e. the "max 3 questions" intake flow, where the claimant's first answer is
+  // one combined narrative covering everything at once rather than separate steps.
+  incident_date?: string | null;
+  incident_location?: string | null;
+  driver_name?: string | null;
+  estimated_cost?: number | null;
+  // Domain-specific fields (Marine's vessel_speed_knots/sea_state/etc, GIT's
+  // vehicle_reg/overturn_cause/etc) come back here too when assessNarrative()
+  // is called with `extra_fields` -- keyed dynamically rather than listed
+  // per-domain, since this type is shared across Motor/Marine/Domestic.
+  [key: string]: string | number | null | undefined;
 };
 
 export async function assessNarrative(data: {
   narrative: string;
   claim_type?: string;
   round?: number;
+  full_extraction?: boolean;
+  // {field_name: plain-language description} -- e.g. { vessel_speed_knots:
+  // "speed in knots, numeric only" } -- for claim types with their own
+  // structured fields beyond the fixed motor-shaped set.
+  extra_fields?: Record<string, string>;
 }): Promise<{
   sufficient: boolean;
   clarifying_question: string | null;
@@ -186,6 +204,10 @@ export async function assessNarrative(data: {
   body.append("narrative", data.narrative);
   if (data.claim_type) body.append("claim_type", data.claim_type);
   body.append("round", String(data.round ?? 0));
+  if (data.full_extraction) body.append("full_extraction", "true");
+  if (data.extra_fields && Object.keys(data.extra_fields).length) {
+    body.append("extra_fields", JSON.stringify(data.extra_fields));
+  }
   const res = await fetch(`${BASE_URL}/api/analysis/intake/assess-narrative`, {
     method: "POST",
     headers: { accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
@@ -213,6 +235,8 @@ export async function submitMemberClaim(data: {
   injuries_reported?: string;
   injury_details?: string;
   id_document?: File;
+  /** Analyst-filed claim: hold the AI analysis until the member has supplied the missing details and photos. */
+  defer_analysis?: boolean;
   // Claim-type-specific fields the business rules engine reads directly
   // (not narrative text) -- e.g. { vessel_id, navigation_zone } for Marine
   // Hull, { shipment_id } for Marine Cargo, { vehicle_reg, driver_name,
@@ -244,6 +268,7 @@ export async function submitMemberClaim(data: {
   }
   data.photos.forEach((p) => formData.append("photos", p));
   if (data.id_document) formData.append("id_document", data.id_document);
+  if (data.defer_analysis) formData.append("defer_analysis", "true");
   const res = await fetch(`${BASE_URL}/api/analysis/member`, {
     method: "POST",
     headers: { accept: "application/json" },
@@ -256,6 +281,7 @@ export async function uploadDocument(data: {
   claimId: string;
   party: "member" | "assessor";
   documentType: "police_abstract" | "id_document" | "garage_quote" | "claim_form"
+    | "marine_hull_claim_form" | "marine_cargo_claim_form" | "goods_in_transit_claim_form"
     | "invoice" | "packing_list" | "bill_of_lading" | "delivery_note" | "survey_report" | "master_statement"
     | "other";
   uploaderId: string;
@@ -324,6 +350,7 @@ export type ClaimFormFields = {
   repairer_name: string | null;
   repairer_address: string | null;
   repairer_phone: string | null;
+  estimated_repair_cost?: number | string | null;
   vehicle_still_in_use: boolean | null;
   police_involved: boolean | null;
   police_station: string | null;
@@ -344,7 +371,13 @@ export type ClaimFormFields = {
   declaration_date: string | null;
 };
 
-export async function extractClaimForm(files: File[], analystId: string): Promise<{
+export type ClaimFormClaimType = "motor" | "marine_hull" | "marine_cargo" | "goods_in_transit";
+
+export async function extractClaimForm(
+  files: File[],
+  analystId: string,
+  claimType: ClaimFormClaimType = "motor"
+): Promise<{
   success: boolean;
   parsed_fields: ClaimFormFields;
   extraction_confidence: number;
@@ -354,6 +387,7 @@ export async function extractClaimForm(files: File[], analystId: string): Promis
 }> {
   const formData = new FormData();
   formData.append("analyst_id", analystId);
+  formData.append("claim_type", claimType);
   files.forEach((f) => formData.append("files", f));
   const res = await fetch(`${BASE_URL}/api/analysis/claim-form/extract`, {
     method: "POST",
@@ -489,6 +523,7 @@ export type DamageDetection = {
   recommended_action: "repair" | "replace";
   reason: string;
   low_confidence?: boolean;
+  vehicle_index?: number;
 };
 
 export type DamageZone = {
@@ -499,6 +534,19 @@ export type DamageZone = {
   description: string;
   bbox_normalized: number[] | null;
   recommended_action: "repair" | "replace";
+  vehicle?: string | null;
+  vehicle_index?: number;
+  corroborated_by_detector?: boolean;
+  needs_confirmation?: boolean;
+  detection_index?: number | null;
+};
+
+export type PhotoVehicle = {
+  index: number;
+  description: string;
+  facing: "front" | "rear" | "side" | "unknown";
+  plate: string | null;
+  bbox_normalized: number[];
 };
 
 export async function saveDamageDecision(data: {

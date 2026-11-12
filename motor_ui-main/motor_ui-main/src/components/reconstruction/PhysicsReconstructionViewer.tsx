@@ -1,6 +1,6 @@
 ﻿import { useMemo, useRef, useState } from "react";
 import { PhysicsReconstruction, VehicleInfo, DEFAULT_LAYERS, CameraMode, DamageZoneWithParty, vehicleInfoFromKey } from "./types";
-import { telemetryBounds, deriveEvents } from "./interpolateTelemetry";
+import { telemetryBounds, deriveEvents, toCanvasFrame } from "./interpolateTelemetry";
 import { usePlaybackClock } from "./usePlaybackClock";
 import ReconstructionCanvas, { CameraView } from "./ReconstructionCanvas";
 import PhysicsHUD from "./PhysicsHUD";
@@ -14,6 +14,11 @@ import CollisionSummaryCard from "./CollisionSummaryCard";
 import DamagePhotoOverlay, { OverlayPhoto } from "./DamagePhotoOverlay";
 import LoadingSequence from "./LoadingSequence";
 import { interpState } from "./interpolateTelemetry";
+import CargoTemperatureChart from "./CargoTemperatureChart";
+import SpeedVerificationPanel from "./SpeedVerificationPanel";
+import ReviewerChecklist from "./ReviewerChecklist";
+import MarineReconstructionReport from "./MarineReconstructionReport";
+import { BASE_URL } from "@/lib/api";
 
 // Human-readable label for a data_sources value. Never surface the raw
 // backend tag (e.g. "llm_extracted") or a vendor name -- this is
@@ -63,7 +68,7 @@ export default function PhysicsReconstructionViewer({
   const [showEvidence, setShowEvidence] = useState(true);
   const evidenceRef = useRef<HTMLDivElement>(null);
 
-  const timeline = physics.timeline;
+  const timeline = useMemo(() => (physics.timeline ? toCanvasFrame(physics.timeline) : physics.timeline), [physics.timeline]);
   const hasTimeline = !!(timeline?.v1_insured_telemetry?.length && timeline?.v2_third_party_telemetry?.length);
 
   const { tStart, tEnd } = useMemo(() => (hasTimeline ? telemetryBounds(timeline!) : { tStart: 0, tEnd: 1 }), [timeline, hasTimeline]);
@@ -99,6 +104,77 @@ export default function PhysicsReconstructionViewer({
       </div>
     );
   }
+  // Marine Cargo has no motion to reconstruct -- a temperature-vs-time
+  // chart (real logger readings + safe-range band) is the actual "visual
+  // reconstruction" for this claim type, not the generic no-timeline
+  // fallback below (which talks about telemetry/narrative-based motion
+  // reconstruction, neither of which applies to a temperature excursion).
+  if (physics.claim_category === "marine_cargo") {
+    return (
+      <div className="space-y-4">
+        <CargoTemperatureChart physics={physics} />
+        <EvidencePanel physics={physics} />
+        <ComparisonTable comparison={physics.comparison} />
+      </div>
+    );
+  }
+
+  // Marine Hull: speed verification is the primary fraud indicator for a
+  // collision/grounding claim, so it leads -- above the video, not buried
+  // below a generic evidence card -- followed by the rendered 2D animation
+  // (when one exists; a "machinery damage"/fire loss type has no
+  // collision/grounding model to animate) and the reviewer checklist.
+  if (physics.claim_category === "marine_hull" && physics.checks) {
+    return <MarineReconstructionReport physics={physics} claimId={claimId} />;
+  }
+  // Hull claims analysed before structured checks existed keep this layout
+  // until they're re-analysed.
+  if (physics.claim_category === "marine_hull") {
+    return (
+      <div className="space-y-4">
+        <SpeedVerificationPanel physics={physics} />
+        {physics.simulation_video_path && (
+          <div className="rounded-2xl border border-border bg-card shadow-sm overflow-hidden">
+            <video
+              key={`${claimId}-video`}
+              controls
+              className="w-full aspect-video bg-black"
+              src={`${BASE_URL}/api/analysis/claims/${claimId}/simulation-video`}
+            />
+          </div>
+        )}
+        <ReviewerChecklist physics={physics} />
+        <EvidencePanel physics={physics} />
+        <ComparisonTable comparison={physics.comparison} />
+      </div>
+    );
+  }
+
+  // GIT reconstructions render their own 2D animation (truck silhouette,
+  // road plane -- see reconstruction_video_renderer.py) rather than feeding
+  // into the car-crash canvas below (ReconstructionCanvas), which expects
+  // Motor-shaped telemetry this reconstruction never produces. Play the
+  // rendered video directly instead of falling through to the generic
+  // "telemetry unavailable" message, which previously left these claims
+  // with no visual at all despite a real video having been rendered
+  // server-side.
+  if (physics.claim_category === "goods_in_transit" && physics.simulation_video_path) {
+    return (
+      <div className="space-y-4">
+        <div className="rounded-2xl border border-border bg-card shadow-sm overflow-hidden">
+          <video
+            key={`${claimId}-video`}
+            controls
+            className="w-full aspect-video bg-black"
+            src={`${BASE_URL}/api/analysis/claims/${claimId}/simulation-video`}
+          />
+        </div>
+        <EvidencePanel physics={physics} />
+        <ComparisonTable comparison={physics.comparison} />
+      </div>
+    );
+  }
+
   if (!hasTimeline) {
     return (
       <div className="space-y-4">
@@ -120,6 +196,7 @@ export default function PhysicsReconstructionViewer({
         <ReconstructionModeBadge physics={physics} />
         <CameraControls active={cameraMode} onSelect={applyCameraPreset} />
       </div>
+      {timeline?.simulation_metadata?.pose_fit && <PoseFitNote physics={physics} fit={timeline.simulation_metadata.pose_fit} />}
 
       <div className="grid grid-cols-1 xl:grid-cols-[200px_1fr_320px] gap-4 min-w-0">
         {/* Left: layers + incident data. The Evidence column (right) is
@@ -257,6 +334,34 @@ export default function PhysicsReconstructionViewer({
           {showEvidence && <div ref={evidenceRef}><EvidencePanel physics={physics} /></div>}
           <ComparisonTable comparison={physics.comparison} />
         </div>
+      </div>
+    </div>
+  );
+}
+
+function PoseFitNote({ physics, fit }: { physics: PhysicsReconstruction; fit: NonNullable<NonNullable<PhysicsReconstruction["timeline"]>["simulation_metadata"]>["pose_fit"] }) {
+  if (!fit) return null;
+  const stated = physics.comparison?.speed_v1_kmh?.reconstructed;
+  const matched = fit.target_relative_yaw_deg != null && Math.abs(fit.achieved_relative_yaw_deg - fit.target_relative_yaw_deg) <= 15;
+  return (
+    <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-950 flex gap-3">
+      <span className="material-symbols-outlined text-[20px] text-sky-700 shrink-0">360</span>
+      <div className="space-y-1">
+        <p className="font-bold">How the vehicles came to rest</p>
+        <p className="leading-relaxed">
+          The animation runs the impact as two rigid bodies, so a corner hit turns the car. The striking vehicle ends {Math.abs(fit.striker_final_yaw_deg).toFixed(0)}° {fit.striker_final_yaw_deg < 0 ? "clockwise" : "counter-clockwise"} of its original heading
+          {fit.target_relative_yaw_deg != null && (matched
+            ? `, matching the ~${fit.target_relative_yaw_deg.toFixed(0)}° angle between the two vehicles seen in the photo.`
+            : `; the photo shows about ${fit.target_relative_yaw_deg.toFixed(0)}° between the vehicles and this model reaches ${fit.achieved_relative_yaw_deg.toFixed(0)}°, so something more than this single impact may have moved them.`)}
+        </p>
+        {(Math.abs(fit.impact_yaw_deg) > 1 || (stated != null && fit.speed_kmh - stated > 3)) && (
+          <p className="leading-relaxed text-sky-900/80">
+            To end where the photo shows, the model needs {Math.abs(fit.impact_yaw_deg) > 1 ? `the striking car already angled about ${Math.abs(fit.impact_yaw_deg).toFixed(0)}° to the ${fit.impact_yaw_deg > 0 ? "right" : "left"} as it hit (consistent with a late swerve, which the account does not mention)` : ""}
+            {Math.abs(fit.impact_yaw_deg) > 1 && stated != null && fit.speed_kmh - stated > 3 ? " and " : ""}
+            {stated != null && fit.speed_kmh - stated > 3 ? `an impact speed of about ${fit.speed_kmh.toFixed(0)} km/h (the crush analysis alone gives ${stated.toFixed(0)} km/h)` : ""}. Worth confirming with the driver.
+          </p>
+        )}
+        {fit.evidence && fit.evidence.length > 0 && <p className="text-[11px] text-sky-900/70">Evidence used: {fit.evidence.join("; ")}.</p>}
       </div>
     </div>
   );

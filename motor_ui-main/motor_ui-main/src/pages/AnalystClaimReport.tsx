@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import AnalystLayout from "@/layouts/AnalystLayout";
+import SiuLayout from "@/layouts/SiuLayout";
+import { escalateToSiu } from "@/lib/hub";
+import RepairShopAssignment from "@/components/hub/RepairShopAssignment";
+import ClaimReservePanel from "@/components/reserving/ClaimReservePanel";
 import { getClaimFullReport, getSimulationStatus, getClaimDecision, recordClaimDecision, explainRiskScore, getAdminClaimDetails, AiInvestigationSummary, BASE_URL } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -9,10 +13,14 @@ import { Button } from "@/components/ui/button";
 import PhysicsReconstructionViewer from "@/components/reconstruction/PhysicsReconstructionViewer";
 import DamagePanel from "@/components/DamagePanel";
 
-export default function AnalystClaimReport() {
+export default function AnalystClaimReport({ portal = "analyst" }: { portal?: "analyst" | "siu" }) {
   const { claimId } = useParams();
   const navigate = useNavigate();
+  const Layout = portal === "siu" ? SiuLayout : AnalystLayout;
+  const [escalating, setEscalating] = useState(false);
+  const [escalateError, setEscalateError] = useState("");
   const [report, setReport] = useState<any>(null);
+  const [assignedAssessor, setAssignedAssessor] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState("overview");
 
@@ -58,7 +66,7 @@ export default function AnalystClaimReport() {
     setSubmittingDecision(true);
     setDecisionError("");
     try {
-      const analystId = localStorage.getItem("analystId") || "analyst";
+      const analystId = (portal === "siu" ? localStorage.getItem("siuId") : localStorage.getItem("analystId")) || "analyst";
       const res = await recordClaimDecision({
         claim_id: claimId,
         decision: decisionAction,
@@ -83,8 +91,8 @@ export default function AnalystClaimReport() {
   };
 
   useEffect(() => {
-    if (!localStorage.getItem("analystId")) {
-      navigate("/analyst/login");
+    if (!localStorage.getItem(portal === "siu" ? "siuId" : "analystId")) {
+      navigate(portal === "siu" ? "/siu/login" : "/analyst/login");
       return;
     }
     if (claimId) {
@@ -96,6 +104,12 @@ export default function AnalystClaimReport() {
         .catch(() => setLoading(false));
     }
   }, [claimId, navigate]);
+
+  // Assessor attached to this claim (assigned automatically at intake)
+  useEffect(() => {
+    if (!claimId) return;
+    getAdminClaimDetails(claimId).then((d) => setAssignedAssessor((d.assignments || [])[0] || null)).catch(() => {});
+  }, [claimId]);
 
   // Fetch Trajectory simulation video data
   useEffect(() => {
@@ -131,20 +145,20 @@ export default function AnalystClaimReport() {
 
   if (loading) {
     return (
-      <AnalystLayout>
+      <Layout>
         <div className="flex items-center justify-center h-full min-h-[400px]">
           <div className="flex flex-col items-center gap-2">
             <div className="size-8 border-4 border-primary border-t-transparent rounded-full animate-spin"></div>
             <p className="text-muted-foreground font-medium">Analyzing claims intelligence database...</p>
           </div>
         </div>
-      </AnalystLayout>
+      </Layout>
     );
   }
 
   if (!report) {
     return (
-      <AnalystLayout>
+      <Layout>
         <div className="flex items-center justify-center h-full p-8 text-center">
           <div className="max-w-md space-y-4">
             <span className="material-symbols-outlined text-destructive text-6xl">error</span>
@@ -153,7 +167,7 @@ export default function AnalystClaimReport() {
             <Link to="/analyst/dashboard" className="inline-block px-6 py-2 bg-primary text-primary-foreground rounded-lg font-bold">Return to Dashboard</Link>
           </div>
         </div>
-      </AnalystLayout>
+      </Layout>
     );
   }
 
@@ -162,6 +176,7 @@ export default function AnalystClaimReport() {
   const ds = report.detection_summary || {};
   const cp = report.cross_party_verification || {};
   const pr = report.physics_reconstruction || {};
+  const isMotorClaim = !/marine|cargo|goods|domestic|home|property/i.test(String(pr.claim_category || report.claim_type || report.claim_details?.claim_type || ""));
   const warnings = report.critical_warnings || [];
   const photoAnomalies = report.fraud_indicators?.photo_anomalies || [];
 
@@ -393,8 +408,30 @@ export default function AnalystClaimReport() {
   const rankedReasons = topReasons
     .sort((a, b) => (severityRank[b.severity] || 0) - (severityRank[a.severity] || 0));
 
+  // "Escalate to SIU": record the decision, post the claim and its reasons to the SIU team's chat, and open that chat.
+  const escalateClaimToSiu = async () => {
+    if (!claimId || escalating) return;
+    setEscalating(true);
+    setEscalateError("");
+    const analystId = localStorage.getItem("analystId") || "analyst";
+    const reasons = rankedReasons.map((r: any) => ({ severity: r.severity, source: r.source, message: r.message }));
+    try {
+      await recordClaimDecision({
+        claim_id: claimId,
+        decision: "ESCALATE",
+        decided_by: analystId,
+        reason: `Escalated to SIU: ${reasons.slice(0, 3).map((r) => r.message).join(" | ")}`.slice(0, 500) || "Escalated to SIU",
+      });
+      const res = await escalateToSiu({ claim_id: claimId, analyst_id: analystId, reasons });
+      navigate(`/analyst/messages/${res.thread_id}`);
+    } catch (e: any) {
+      setEscalateError(e?.message || "Could not escalate this claim.");
+      setEscalating(false);
+    }
+  };
+
   return (
-    <AnalystLayout>
+    <Layout>
       <div className="p-8 max-w-7xl mx-auto w-full space-y-8 pb-24">
         {/* Header Section -- compact, plain-text title + a single status
             pill (Minet-reference style: small breadcrumb, modest heading,
@@ -427,6 +464,13 @@ export default function AnalystClaimReport() {
                 <span className="material-symbols-outlined text-[16px]">shield</span>
                 AI Core Security & Fraud Intelligence Division
               </p>
+              <p className="mt-2 inline-flex items-center gap-2 rounded-full border border-primary/20 bg-primary/5 px-3 py-1 text-xs font-semibold text-foreground">
+                <span className="material-symbols-outlined text-[16px] text-primary">engineering</span>
+                Assigned assessor:{" "}
+                {assignedAssessor
+                  ? <span>{assignedAssessor.assessor_name || assignedAssessor.assessor_id} <span className="font-mono text-muted-foreground">({assignedAssessor.assessor_id})</span>{assignedAssessor.status ? <span className="ml-1 capitalize text-muted-foreground">· {String(assignedAssessor.status).replace("_", " ")}</span> : null}</span>
+                  : <span className="text-muted-foreground">not yet assigned</span>}
+              </p>
             </div>
             <p className="text-xs text-muted-foreground font-mono">
               {new Date(report.analysis_timestamp).toLocaleString()}
@@ -436,6 +480,7 @@ export default function AnalystClaimReport() {
           {fa.decision_reason && (
             <p className="text-sm text-foreground/80 leading-relaxed">{fa.decision_reason}</p>
           )}
+          {portal === "analyst" && !/marine|cargo|goods|domestic|home|property/i.test(String(pr.claim_category || report.claim_type || report.claim_details?.claim_type || "")) && <RepairShopAssignment claimId={report.claim_id} />}
         </div>
 
         {/* Why This Claim Was Flagged + Final Triage Decision side by side --
@@ -596,13 +641,17 @@ export default function AnalystClaimReport() {
                   <span className="material-symbols-outlined text-[18px]">block</span>
                   Deny Claim
                 </Button>
-                <Button
-                  className="bg-amber-500 hover:bg-amber-600 text-white font-bold flex items-center gap-2"
-                  onClick={() => setDecisionAction("ESCALATE")}
-                >
-                  <span className="material-symbols-outlined text-[18px]">priority_high</span>
-                  Escalate to SIU
-                </Button>
+                {portal === "analyst" && (
+                  <Button
+                    className="bg-amber-500 hover:bg-amber-600 text-white font-bold flex items-center gap-2"
+                    onClick={escalateClaimToSiu}
+                    disabled={escalating}
+                  >
+                    <span className="material-symbols-outlined text-[18px]">priority_high</span>
+                    {escalating ? "Escalating…" : "Escalate to SIU"}
+                  </Button>
+                )}
+                {escalateError && <p className="w-full text-xs text-destructive font-semibold">{escalateError}</p>}
               </div>
             )}
           </CardContent>
@@ -617,6 +666,7 @@ export default function AnalystClaimReport() {
             { id: "physics", label: "Trajectory Simulation", icon: "architecture" },
             { id: "media", label: "Media & Photo Anomaly", icon: "photo_library" },
             { id: "alignment", label: "Document Alignment", icon: "compare_arrows" },
+            ...(isMotorClaim ? [{ id: "reserves", label: "Reserves", icon: "account_balance" }] : []),
           ].map((tab) => (
             <button
               key={tab.id}
@@ -766,13 +816,26 @@ export default function AnalystClaimReport() {
                       Verification Pipeline
                     </h4>
                     <div className="space-y-2.5">
-                      {Object.entries(report.parties_analyzed || {}).map(([party, done]) => (
+                      {Object.entries(report.parties_analyzed || {})
+                        // Repair Shop has no Marine equivalent -- no marine
+                        // repair-shop portal/submission flow exists in this
+                        // system, so this stage can never actually complete
+                        // for a Marine claim and would sit at PENDING
+                        // forever, misleadingly implying a step that's
+                        // still coming rather than one that doesn't apply.
+                        .filter(([party]) => !(party === "repair_shop" && pr.claim_category !== "motor"))
+                        .map(([party, done]) => (
                         <div key={party} className="flex items-center justify-between p-2.5 bg-muted/30 rounded-xl border border-border/50">
                           <span className="text-xs font-bold capitalize text-foreground flex items-center gap-2">
                             <span className="material-symbols-outlined text-sm">
                               {party === "member" ? "person" : party === "assessor" ? "engineering" : "build"}
                             </span>
-                            {party.replace("_", " ")}
+                            {/* Marine Hull's inspecting party is a surveyor,
+                                not an "assessor" in the Motor sense -- same
+                                role in the data model (assessors table,
+                                specialization="marine"), different real-world
+                                title. */}
+                            {party === "assessor" && pr.claim_category === "marine_hull" ? "Surveyor" : party.replace("_", " ")}
                           </span>
                           <span className={`text-[10px] font-black px-2.5 py-0.5 rounded-full ${done ? "bg-emerald-500/10 text-emerald-600" : "bg-muted text-muted-foreground"}`}>
                             {done ?"COMPLETE":"PENDING"}
@@ -795,13 +858,16 @@ export default function AnalystClaimReport() {
                         </span>
                       </div>
                       <div className="flex justify-between p-1 border-t border-dashed">
-                        <span className="text-muted-foreground font-semibold">Assessor Physical Estimate</span>
+                        <span className="text-muted-foreground font-semibold">
+                          {pr.claim_category === "marine_hull" ? "Surveyor Physical Estimate" : "Assessor Physical Estimate"}
+                        </span>
                         <span className="font-bold text-foreground">
                           {report.assessor_submission?.report_details?.estimated_cost || report.assessor_submission?.estimated_cost
                             ? `KES ${Number(report.assessor_submission?.report_details?.estimated_cost || report.assessor_submission?.estimated_cost).toLocaleString()}`
                             : "N/A"}
                         </span>
                       </div>
+                      {pr.claim_category === "motor" && (
                       <div className="flex justify-between p-1 border-t border-dashed">
                         <span className="text-muted-foreground font-semibold">Repair Shop Invoice Proposal</span>
                         <span className="font-bold text-foreground">
@@ -810,6 +876,7 @@ export default function AnalystClaimReport() {
                             : "N/A"}
                         </span>
                       </div>
+                      )}
                       <div className="flex justify-between p-1 border-t border-dashed">
                         <span className="text-muted-foreground font-semibold flex items-center gap-1">
                           <span className="material-symbols-outlined text-[13px]">smart_toy</span>
@@ -838,7 +905,7 @@ export default function AnalystClaimReport() {
                       narrative_analysis: narrativeIssues,
                       business_rules: report.business_rules?.findings || [],
                     }}
-                    onStartReview={() => { setDecisionAction("ESCALATE"); decisionPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }); }}
+                    onStartReview={() => { if (portal === "analyst") escalateClaimToSiu(); }}
                     onViewFindings={() => setActiveTab("media")}
                   />
                 )}
@@ -982,21 +1049,22 @@ export default function AnalystClaimReport() {
               {/* Submissions comparison layout Stacked Vertically */}
               <div className="flex flex-col gap-6 w-full">
                 {[
-                  { 
-                    title: "Member Submission", 
-                    data: report.member_submission, 
-                    icon: "person" 
+                  {
+                    title: "Member Submission",
+                    data: report.member_submission,
+                    icon: "person"
                   },
-                  { 
-                    title: "Assessor Submission", 
-                    data: report.assessor_submission, 
-                    icon: "engineering" 
+                  {
+                    title: pr.claim_category === "marine_hull" ? "Surveyor Submission" : "Assessor Submission",
+                    data: report.assessor_submission,
+                    icon: "engineering"
                   },
-                  { 
-                    title: "Repair Shop Submission", 
-                    data: report.repair_shop_submission, 
-                    icon: "build" 
-                  },
+                  // Repair Shop is Motor-only -- Marine has no equivalent party.
+                  ...(pr.claim_category === "motor" ? [{
+                    title: "Repair Shop Submission",
+                    data: report.repair_shop_submission,
+                    icon: "build"
+                  }] : []),
                 ].map((sub) => (
                   <div key={sub.title} className="bg-card p-6 rounded-2xl border border-border shadow-sm space-y-4 w-full">
                     <h4 className="text-xs font-black text-muted-foreground uppercase tracking-widest flex items-center gap-2">
@@ -1150,6 +1218,11 @@ export default function AnalystClaimReport() {
             </div>
           )}
 
+          {/* RESERVES (motor only) */}
+          {activeTab === "reserves" && isMotorClaim && claimId && (
+            <div className="animate-in fade-in duration-300"><ClaimReservePanel claimId={claimId} /></div>
+          )}
+
           {/* TAB 4: MEDIA & PHOTO ANOMALIES */}
           {activeTab === "media" && (
             <div className="space-y-8 animate-in fade-in duration-300">
@@ -1291,17 +1364,22 @@ export default function AnalystClaimReport() {
                               </Badge>
                             </div>
 
-                            {/* damageZones ("(scan)" whole-photo part-name
-                                guesses) intentionally not passed -- see the
-                                matching note in AssessorClaimDetails.tsx. Only
-                                the trained detector's own findings gate whether
-                                this panel renders now. */}
-                            {result?.detections?.length > 0 ? (
+                            {/* damageZones ("(scan)" whole-photo part-name guesses) --
+                                re-enabled (2026-10-30), same fix as AssessorClaimDetails.tsx:
+                                part_identifier.py's prompts now carry explicit part-
+                                boundary guidance for the adjacent-panel mislabeling
+                                (bumper/fender/headlamp/grille) that caused this to be
+                                turned off. */}
+                            {(result?.detections?.length > 0 || result?.damage_zones?.length > 0) ? (
                               <DamagePanel
                                 claimId={claimId || ""}
                                 photoId={photo.id}
                                 filename={photo.filename}
                                 detections={result.detections || []}
+                                damageZones={result.damage_zones || []}
+                                unverifiedZones={result.unverified_damage_zones || []}
+                                vehicles={result.vehicles || []}
+                                collisionSummary={result.collision_summary}
                                 assessorId={localStorage.getItem("analystId") || ""}
                                 existingDecisions={Object.fromEntries(
                                   (photoDetails?.damage_decisions || [])
@@ -1554,7 +1632,7 @@ export default function AnalystClaimReport() {
 
         </div>
       </div>
-    </AnalystLayout>
+    </Layout>
   );
 }
 

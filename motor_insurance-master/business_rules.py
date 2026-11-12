@@ -48,6 +48,27 @@ _COMMERCIAL_USE_KEYWORDS = (
 
 _THEFT_KEYWORDS = ("stolen", "theft", "carjack", "hijack")
 
+# Places that lie inside each seeded navigation zone. Claimants describe
+# where a loss happened by port or landmark ("Kilindini Harbour"), which
+# shares no words with the zone's own name ("Kenyan coastal waters"), so
+# BR-LOC-004 needs to know which places belong to which zone when no GPS
+# position was given. Illustrative, not exhaustive.
+_ZONE_PLACE_NAMES = {
+    "Kenyan coastal waters": (
+        "mombasa", "kilindini", "likoni", "port reitz", "tudor creek", "nyali", "bamburi", "mtwapa", "kilifi",
+        "watamu", "mida creek", "malindi", "ngomeni", "lamu", "shela", "manda", "pate", "faza", "kiwayu", "kiunga",
+        "diani", "tiwi", "gazi", "msambweni", "funzi", "shimoni", "wasini", "vanga", "kenyan coast", "kenya coast",
+    ),
+    "Lake Victoria": (
+        "lake victoria", "kisumu", "winam", "homa bay", "mbita", "rusinga", "mfangano", "kendu bay", "sindo",
+        "usenge", "port victoria", "asembo", "dunga",
+    ),
+    "Cape Town coastal waters": (
+        "cape town", "table bay", "false bay", "hout bay", "simon's town", "simons town", "robben island",
+        "granger bay", "v&a waterfront",
+    ),
+}
+
 # Admin-configurable thresholds (Settings page, Admin Portal) -- every entry
 # here is a numeric knob a rule below reads via self.config[key] instead of
 # a hardcoded literal, so an admin can retune sensitivity without a code
@@ -241,7 +262,7 @@ class BusinessRulesEngine:
         # already covered by _rule_photo_metadata_variance above.
         self._rule_cover_section_applicability(result, claim_type, narrative_text, policy_sections)
         self._rule_insured_subject_match(result, claim_type, policy, incident_details)
-        self._rule_geographic_scope(result, claim_type, policy, incident_details)
+        self._rule_geographic_scope(result, claim_type, policy, incident_details, claim_id)
         self._rule_security_warranty_referral(result, claim_type, policy, incident_details, narrative_text)
         self._rule_recent_cover_change(result, claim_type, policy, accident_dt)
         self._rule_transit_custody_window(result, claim_type, policy, accident_dt)
@@ -970,15 +991,31 @@ class BusinessRulesEngine:
             if not claimed_vessel or not policy_vessel:
                 result.skipped.append(rule_id)
                 return
-            if claimed_vessel != policy_vessel:
+            # Claimants know their vessel by its registration number or name,
+            # not this system's internal vessel_id -- either identifier on the
+            # policy counts as a match.
+            norm = lambda s: re.sub(r"[\s\-_/.]", "", str(s)).upper()
+            known_ids = {norm(v) for v in (policy_vessel, policy.get("registration_number")) if v}
+            if norm(claimed_vessel) in known_ids:
+                result.skipped.append(rule_id)
+                return
+            on_file = policy.get("registration_number") or policy_vessel
+            if any(ch.isdigit() for ch in str(claimed_vessel)):
                 result.findings.append(RuleFinding(
                     rule_id, "high",
-                    f"The claim references vessel {claimed_vessel}, but this policy insures {policy_vessel} -- "
+                    f"The claim references vessel {claimed_vessel}, but this policy insures {on_file} -- "
                     f"confirm the correct policy/vessel before proceeding.",
                     80,
                 ))
             else:
-                result.skipped.append(rule_id)
+                # A name with no number can't be checked: the policy records
+                # the vessel's registration, not its name.
+                result.findings.append(RuleFinding(
+                    rule_id, "medium",
+                    f"The claim names the vessel \"{claimed_vessel}\", but this policy records it only by "
+                    f"registration ({on_file}) -- confirm it is the insured vessel.",
+                    55,
+                ))
         elif claim_type in ("marine_cargo", "goods_in_transit"):
             claimed_ref = incident_details.get("shipment_id") or incident_details.get("transit_id")
             policy_ref = policy.get("shipment_id") or policy.get("transit_id")
@@ -1024,7 +1061,73 @@ class BusinessRulesEngine:
         else:
             result.skipped.append(rule_id)
 
-    def _rule_geographic_scope(self, result, claim_type, policy, incident_details):
+    def _resolve_incident_position(self, claim_id, incident_details):
+        """
+        Resolves an (lon, lat) position for the incident, in priority order:
+        1. The AIS track's point nearest incident_datetime, if one was
+           uploaded -- highest fidelity, measured not typed.
+        2. An optional manual lat/lon pair from intake
+           (MarineClaimChatbot.tsx's Hull chain).
+        3. None -- callers fall back to the exact-string zone-name compare,
+           unchanged from before this existed. Never fabricated.
+        """
+        try:
+            records = self.db.get_tracking_data_by_claim(claim_id) or []
+        except Exception:
+            records = []
+
+        incident_dt = _parse_date(incident_details.get("incident_datetime")) if incident_details.get("incident_datetime") else None
+        for rec in records:
+            if rec.get("data_type") != "ais_gps":
+                continue
+            summary = rec.get("parsed_summary") or {}
+            points = summary.get("points", [])
+            if not points:
+                continue
+            best = None
+            if incident_dt is not None:
+                best_delta = None
+                for p in points:
+                    ts = _parse_date(p.get("timestamp"))
+                    if ts is None:
+                        continue
+                    delta = abs((ts - incident_dt).total_seconds())
+                    if best_delta is None or delta < best_delta:
+                        best, best_delta = p, delta
+            best = best or points[0]
+            try:
+                if best.get("lon") is not None and best.get("lat") is not None:
+                    return float(best["lon"]), float(best["lat"])
+            except (TypeError, ValueError):
+                pass
+
+        try:
+            lon = incident_details.get("incident_lon")
+            lat = incident_details.get("incident_lat")
+            if lon not in (None, "") and lat not in (None, ""):
+                return float(lon), float(lat)
+        except (TypeError, ValueError):
+            pass
+
+        return None
+
+    @staticmethod
+    def _point_in_polygon(point, polygon):
+        """Standard ray-casting point-in-polygon test. `point` is (lon, lat);
+        `polygon` is a list of [lon, lat] pairs. Plain Python, no GIS
+        dependency -- appropriate for the illustrative (not survey-grade)
+        polygons this system seeds, see database.py's navigation_zones."""
+        x, y = point
+        inside = False
+        n = len(polygon)
+        for i in range(n):
+            x1, y1 = polygon[i]
+            x2, y2 = polygon[(i + 1) % n]
+            if ((y1 > y) != (y2 > y)) and (x < (x2 - x1) * (y - y1) / (y2 - y1 + 1e-12) + x1):
+                inside = not inside
+        return inside
+
+    def _rule_geographic_scope(self, result, claim_type, policy, incident_details, claim_id=None):
         """BR-LOC-004: the loss location must fall inside what the policy
         actually covers -- Domestic's risk address, Hull's navigation area,
         or Goods in Transit's approved route."""
@@ -1050,20 +1153,68 @@ class BusinessRulesEngine:
             else:
                 result.skipped.append(rule_id)
         elif claim_type == "marine_hull":
-            stated_zone = incident_details.get("navigation_zone")
             policy_zone = policy.get("navigation_zone")
-            if not stated_zone or not policy_zone:
+            if not policy_zone:
                 result.skipped.append(rule_id)
                 return
-            if stated_zone != policy_zone:
+
+            # Point-in-polygon containment when a real position is
+            # resolvable and the policy's zone has a seeded polygon --
+            # a strict upgrade over the exact-string compare below, not a
+            # replacement: falls straight through to it when either piece
+            # of data is missing.
+            position = self._resolve_incident_position(claim_id, incident_details) if claim_id else None
+            polygon = self.db.get_navigation_zone_polygon(policy_zone) if position else None
+            if position and polygon:
+                if not self._point_in_polygon(position, polygon):
+                    result.findings.append(RuleFinding(
+                        rule_id, "high",
+                        f"The incident position ({position[1]:.4f}, {position[0]:.4f}) falls outside the "
+                        f"vessel's permitted navigation zone (\"{policy_zone}\") -- refer for a coverage check. "
+                        f"(Illustrative zone boundary, not survey-grade GIS data.)",
+                        75,
+                    ))
+                else:
+                    result.skipped.append(rule_id)
+                return
+
+            stated_zone = incident_details.get("navigation_zone")
+            if not stated_zone:
+                result.skipped.append(rule_id)
+                return
+            # Keyword-overlap, not exact-string-equality -- the same
+            # relaxation _rule_location_narrative_correlation already uses
+            # for Domestic. A specific incident location ("Table Bay Harbor
+            # Approach, Cape Town") is legitimately how an analyst/claimant
+            # would describe where a loss happened, and will never equal
+            # the policy's broader zone description ("Cape Town coastal
+            # waters") character-for-character -- exact match flagged every
+            # such claim as "outside the navigation zone" even when it
+            # plainly wasn't.
+            if self._location_keywords(stated_zone) & self._location_keywords(policy_zone):
+                result.skipped.append(rule_id)
+                return
+            stated = stated_zone.lower()
+            zone_of = lambda zone: any(place in stated for place in _ZONE_PLACE_NAMES.get(zone, ()))
+            if zone_of(policy_zone):
+                result.skipped.append(rule_id)
+                return
+            other_zone = next((z for z in _ZONE_PLACE_NAMES if z != policy_zone and zone_of(z)), None)
+            if other_zone:
                 result.findings.append(RuleFinding(
                     rule_id, "high",
-                    f"The incident is reported in \"{stated_zone}\", outside the vessel's permitted "
-                    f"navigation area (\"{policy_zone}\") -- refer for a coverage check.",
+                    f"The incident is reported in \"{stated_zone}\" ({other_zone}), outside the vessel's "
+                    f"permitted navigation area (\"{policy_zone}\") -- refer for a coverage check.",
                     75,
                 ))
             else:
-                result.skipped.append(rule_id)
+                # Unrecognised place and no position: can't tell either way.
+                result.findings.append(RuleFinding(
+                    rule_id, "medium",
+                    f"Can't confirm from the description alone that \"{stated_zone}\" is inside the vessel's "
+                    f"permitted navigation area (\"{policy_zone}\") -- ask for the incident position or AIS track.",
+                    55,
+                ))
         else:
             result.skipped.append(rule_id)
 

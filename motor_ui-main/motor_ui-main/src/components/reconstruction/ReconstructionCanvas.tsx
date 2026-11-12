@@ -334,7 +334,19 @@ export default function ReconstructionCanvas({
     const roadWm = Math.max(6, halfExtent * 0.12);
     const groundTL = worldToScreen(-halfExtent * 3, -halfExtent * 3);
     const groundBR = worldToScreen(halfExtent * 3, halfExtent * 3);
+    const rigid = timeline.simulation_metadata?.impact_model === "rigid_body_offset_v1";
     ctx.fillStyle = ROAD_COLOR;
+    if (rigid) {
+      // Same-direction collision on a carriageway: one wide road running along the direction of travel.
+      const carriage = 14;
+      const rTL = worldToScreen(-carriage / 2, -halfExtent * 3);
+      ctx.fillRect(rTL.x, groundTL.y, toPx(carriage), groundBR.y - groundTL.y);
+      ctx.strokeStyle = ROAD_BORDER; ctx.lineWidth = 1.5;
+      [-carriage / 2, carriage / 2].forEach((off) => { const a = worldToScreen(off, -halfExtent * 3); const b = worldToScreen(off, halfExtent * 3); ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); });
+      ctx.strokeStyle = LANE_COLOR; ctx.lineWidth = Math.max(1, toPx(0.15)); ctx.setLineDash([toPx(2), toPx(3)]);
+      [-3.5, 3.5].forEach((off) => { const a = worldToScreen(off, -halfExtent * 3); const b = worldToScreen(off, halfExtent * 3); ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); });
+      ctx.setLineDash([]);
+    } else {
     const hRoadTL = worldToScreen(-halfExtent * 3, -roadWm / 2);
     ctx.fillRect(groundTL.x, hRoadTL.y, groundBR.x - groundTL.x, toPx(roadWm));
     const vRoadTL = worldToScreen(-roadWm / 2, -halfExtent * 3);
@@ -358,6 +370,7 @@ export default function ReconstructionCanvas({
       const d = worldToScreen(off, halfExtent * 3);
       ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(d.x, d.y); ctx.stroke();
     });
+    }
 
     // ── Telemetry-derived state ─────────────────────────────────
     const t1 = timeline.v1_insured_telemetry;
@@ -377,10 +390,15 @@ export default function ReconstructionCanvas({
     // to a 90-degree T-bone.
     const dx1 = t1[t1.length - 1].position[0] - t1[0].position[0];
     const dy1 = t1[t1.length - 1].position[1] - t1[0].position[1];
-    const heading1 = (dx1 === 0 && dy1 === 0) ? Math.PI / 2 : Math.atan2(dy1, dx1);
+    const heading1Legacy = (dx1 === 0 && dy1 === 0) ? Math.PI / 2 : Math.atan2(dy1, dx1);
+    const heading1 = s1.headingRad != null && s2.headingRad != null ? (s1.headingRad as number) : heading1Legacy;
     const dx2 = t2[t2.length - 1].position[0] - t2[0].position[0];
     const dy2 = t2[t2.length - 1].position[1] - t2[0].position[1];
-    const heading2 = (dx2 === 0 && dy2 === 0) ? Math.PI : Math.atan2(dy2, dx2);
+    const heading2Legacy = (dx2 === 0 && dy2 === 0) ? Math.PI : Math.atan2(dy2, dx2);
+    // Rigid-body timelines carry each vehicle's actual body heading per frame (it changes after an
+    // offset hit); older ones only have positions, so the heading is read off the net displacement.
+    const hasBodyHeading = s1.headingRad != null && s2.headingRad != null;
+    const heading2 = hasBodyHeading ? (s2.headingRad as number) : heading2Legacy;
 
     // heading1 is V1's direction of TRAVEL, not necessarily which way its
     // body faces -- those are the same thing for a normal forward impact,

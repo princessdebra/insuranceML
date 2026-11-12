@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 GMAIL_ADDRESS = os.environ.get("GMAIL_ADDRESS", "")
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
-FRONTEND_BASE_URL = os.environ.get("FRONTEND_BASE_URL", "http://41.90.122.129:2002")
+FRONTEND_BASE_URL = os.environ.get("FRONTEND_BASE_URL", "https://motorinsurance.xeai.uk").rstrip("/")
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 587
@@ -69,6 +69,7 @@ def send_add_photos_email(
     member_id: str,
     claim_id: str,
     missing_field_labels: Optional[List[str]] = None,
+    claim_category: Optional[str] = None,
 ) -> bool:
     """
     Sent when a claims analyst files on a member's behalf without photos --
@@ -81,16 +82,42 @@ def send_add_photos_email(
     missing_field_labels: human-readable labels for any claim fields the
     paper form left blank (e.g. "Estimated Repair Cost (KES)") -- the same
     member claim page lets them fill these in alongside the photos.
+
+    claim_category: when this is a Marine/GIT claim, "photos of the damage"
+    reads oddly (there's often no vehicle-damage photo at all -- a Hull
+    claim wants a photo of the vessel and/or an AIS track, a Cargo/GIT claim
+    wants invoices/delivery notes and a temperature/telematics log) -- swaps
+    in wording that actually matches what that claim type's evidence is.
     """
     link = f"{FRONTEND_BASE_URL}/member/claim/{claim_id}?member_id={member_id}"
-    subject = f"Add photos to your claim {claim_id}"
+
+    if claim_category in ("marine_hull", "marine_cargo", "goods_in_transit"):
+        evidence_noun = {
+            "marine_hull": "photos of the vessel and any AIS/GPS track",
+            "marine_cargo": "invoices, packing lists, and any temperature log",
+            "goods_in_transit": "invoices, delivery notes, and any telematics log",
+        }[claim_category]
+        subject = f"Add evidence to your claim {claim_id}"
+        intro = (
+            f"Our claims team has filed claim <strong>{claim_id}</strong> on your behalf. "
+            f"Adding {evidence_noun} now helps us process your claim faster."
+        )
+        button_label = "Complete My Claim" if missing_field_labels else "Add Evidence to My Claim"
+    else:
+        subject = f"Add photos to your claim {claim_id}"
+        intro = (
+            f"Our claims team has filed claim <strong>{claim_id}</strong> on your behalf "
+            f"following your recent call. If you have photos of the damage, adding them "
+            f"now helps us process your claim faster."
+        )
+        button_label = "Complete My Claim" if missing_field_labels else "Add Photos to My Claim"
 
     missing_fields_html = ""
     if missing_field_labels:
         items = "".join(f"<li>{label}</li>" for label in missing_field_labels)
         missing_fields_html = f"""
       <p>
-        A few details on the form were also left blank -- please fill these in too
+        A few details were also left blank -- please fill these in too
         when you visit the link below:
       </p>
       <ul style="margin: 0 0 16px;">{items}</ul>
@@ -100,16 +127,12 @@ def send_add_photos_email(
     <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
       <h2 style="color: #009476;">Claims Intelligence AI</h2>
       <p>Hi {member_name},</p>
-      <p>
-        Our claims team has filed claim <strong>{claim_id}</strong> on your behalf
-        following your recent call. If you have photos of the damage, adding them
-        now helps us process your claim faster.
-      </p>
+      <p>{intro}</p>
       {missing_fields_html}
       <p style="margin: 24px 0;">
         <a href="{link}" style="background: #009476; color: #ffffff; padding: 12px 24px;
            border-radius: 8px; text-decoration: none; font-weight: bold;">
-          {"Complete My Claim" if missing_field_labels else "Add Photos to My Claim"}
+          {button_label}
         </a>
       </p>
       <p style="color: #666; font-size: 12px;">

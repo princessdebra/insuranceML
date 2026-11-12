@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import AnalystLayout from "@/layouts/AnalystLayout";
+import PremiumSelect from "@/components/PremiumSelect";
 import { getAnalystClaims, listAllClaims, ClaimListEntry } from "@/lib/api";
 
 export default function AnalystDashboard() {
@@ -28,7 +29,7 @@ export default function AnalystDashboard() {
   // minutes; without this an analyst would have to manually refresh to see
   // it resolve.
   const claimsForPolling = data?.claims || [];
-  const hasPendingClaims = claimsForPolling.some((c: any) => c.risk_level === "pending");
+  const hasPendingClaims = claimsForPolling.some((c: any) => c.risk_level === "pending" && !c.analysis_deferred);
 
   useEffect(() => {
     if (!hasPendingClaims) return;
@@ -55,7 +56,7 @@ export default function AnalystDashboard() {
   }
 
   const claims = data?.claims || [];
-  const pendingCount = claims.filter((c: any) => c.risk_level === "pending").length;
+  const pendingCount = claims.filter((c: any) => c.risk_level === "pending" && !c.analysis_deferred).length;
   const filedToday = claims.filter((c: any) => c.created_at?.split(" ")[0] === new Date().toISOString().split("T")[0]).length;
   const avgRisk = claims.length
     ? Math.round(claims.filter((c: any) => c.risk_level !== "pending").reduce((s: number, c: any) => s + (c.fraud_risk_score || 0), 0) / Math.max(1, claims.filter((c: any) => c.risk_level !== "pending").length))
@@ -105,21 +106,22 @@ export default function AnalystDashboard() {
             Picking up a follow-up call about a claim a colleague filed? Pick it from the full list below.
           </p>
           <div className="flex gap-2 max-w-xl flex-wrap">
-            <select
-              value={selectedClaimId}
-              onChange={(e) => setSelectedClaimId(e.target.value)}
-              className="flex-1 min-w-[280px] h-11 px-4 rounded-lg border border-border bg-background text-sm focus:border-primary focus:ring-1 focus:ring-primary outline-none"
-            >
-              <option value="">
-                {allClaims.length === 0 ? "Loading claims..." : `Select a claim (${allClaims.length})`}
-              </option>
-              {allClaims.map((c) => (
-                <option key={c.claim_id} value={c.claim_id}>
-                  {c.claim_id} — {c.member_name || c.member_id || "Unknown member"}
-                  {c.location ? ` — ${c.location}` : ""}
-                </option>
-              ))}
-            </select>
+            <div className="flex-1 min-w-[280px]">
+              <PremiumSelect
+                value={selectedClaimId}
+                onChange={setSelectedClaimId}
+                placeholder={allClaims.length === 0 ? "Loading claims…" : `Select a claim (${allClaims.length})`}
+                searchPlaceholder="Search by claim ID, member or location…"
+                emptyText="No claims match your search."
+                options={allClaims.map((c) => ({
+                  value: c.claim_id,
+                  label: c.claim_id,
+                  sub: `${c.member_name || c.member_id || "Unknown member"}${c.location ? ` · ${c.location}` : ""}`,
+                  meta: c.created_at ? new Date(c.created_at.replace(" ", "T")).toLocaleDateString("en-KE", { day: "numeric", month: "short" }) : undefined,
+                  icon: "description",
+                }))}
+              />
+            </div>
             <Link
               to={selectedClaimId ? `/analyst/claim/${selectedClaimId}` : "#"}
               aria-disabled={!selectedClaimId}
@@ -220,7 +222,12 @@ export default function AnalystDashboard() {
                         </div>
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap">
-                        {claim.risk_level === "pending" ? (
+                        {claim.analysis_deferred ? (
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700">
+                            <span className="material-symbols-outlined text-[16px]">mail</span>
+                            Waiting for the member
+                          </span>
+                        ) : claim.risk_level === "pending" ? (
                           <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground italic">
                             <span className="size-3 border-2 border-muted-foreground/40 border-t-primary rounded-full animate-spin"></span>
                             Analyzing...
@@ -230,7 +237,9 @@ export default function AnalystDashboard() {
                         )}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap">
-                        {claim.risk_level === "pending" ? (
+                        {claim.analysis_deferred ? (
+                          <span className="text-xs text-muted-foreground italic">analysis starts when photos arrive</span>
+                        ) : claim.risk_level === "pending" ? (
                           <span className="text-sm text-muted-foreground italic">pending</span>
                         ) : (
                           <span className={`px-2.5 py-1 rounded-full text-xs font-bold border capitalize ${getRiskBadgeStyles(claim.risk_level)}`}>

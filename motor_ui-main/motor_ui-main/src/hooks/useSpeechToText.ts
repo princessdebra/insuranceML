@@ -33,7 +33,7 @@ function isSupported(): boolean {
   );
 }
 
-export function useSpeechToText({ onTranscript }: { onTranscript: (finalText: string) => void }) {
+export function useSpeechToText({ onTranscript, language = "en" }: { onTranscript: (finalText: string) => void; language?: "en" | "sw" }) {
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -77,7 +77,7 @@ export function useSpeechToText({ onTranscript }: { onTranscript: (finalText: st
         setTranscribing(true);
         try {
           const ext = (recorder.mimeType || "audio/webm").includes("mp4") ? "mp4" : "webm";
-          const result = await transcribeAudio(blob, `answer.${ext}`);
+          const result = await transcribeAudio(blob, `answer.${ext}`, language);
           if (result.success && result.text) {
             onTranscript(result.text);
           } else {
@@ -97,7 +97,7 @@ export function useSpeechToText({ onTranscript }: { onTranscript: (finalText: st
       setError("Microphone access was blocked or unavailable. Allow it in your browser settings to use voice input.");
       cleanupStream();
     }
-  }, [cleanupStream, onTranscript]);
+  }, [cleanupStream, onTranscript, language]);
 
   const stop = useCallback(() => {
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {

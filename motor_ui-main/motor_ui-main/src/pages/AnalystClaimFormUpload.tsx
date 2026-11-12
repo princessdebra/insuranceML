@@ -95,6 +95,9 @@ export default function AnalystClaimFormUpload() {
       setIncidentDate(f.accident_date || "");
       setIncidentLocation(f.accident_place || "");
       setDriverName(f.driver_name || f.insured_full_name || "");
+      // The repair estimate printed in Section C of the form -- digits only, whatever currency formatting the OCR kept.
+      const costDigits = String(f.estimated_repair_cost ?? "").replace(/[^0-9.]/g, "");
+      setEstimatedCost(costDigits ? String(Math.round(Number(costDigits))) : "");
       const narrativeParts = [
         f.damage_description && `Reported damage: ${f.damage_description}`,
         f.driver_statement && `Driver's statement: ${f.driver_statement}`,
@@ -225,6 +228,9 @@ export default function AnalystClaimFormUpload() {
         location: incidentLocation,
         incident_date: incidentDate,
         photos: [],
+        // The member supplies the photos (and any blank fields) from the emailed link; the AI analysis
+        // starts once they have, not before.
+        defer_analysis: true,
         third_party_involved: thirdPartyInvolved,
         third_party_details: thirdPartyDetails,
         police_reported: policeReported,
@@ -484,7 +490,7 @@ export default function AnalystClaimFormUpload() {
             <span className="material-symbols-outlined text-emerald-600 text-5xl">check_circle</span>
             <div>
               <h3 className="text-xl font-bold text-foreground">Claim Created</h3>
-              <p className="text-sm text-muted-foreground mt-1">Claim <b className="text-foreground">{createdClaimId}</b> has been filed from the uploaded form and is now processing.</p>
+              <p className="text-sm text-muted-foreground mt-1">Claim <b className="text-foreground">{createdClaimId}</b> has been filed from the uploaded form and assigned to an assessor. The AI analysis starts once the member has filled in the missing details and uploaded photos of the damage.</p>
             </div>
 
             <div className={`text-left text-xs rounded-lg p-3.5 flex items-start gap-2.5 ${photoRequestSent ? "bg-emerald-500/5 border border-emerald-500/20 text-emerald-700" : "bg-amber-500/5 border border-amber-500/20 text-amber-700"}`}>

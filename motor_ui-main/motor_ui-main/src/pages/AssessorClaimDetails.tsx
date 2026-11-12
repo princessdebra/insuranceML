@@ -154,14 +154,8 @@ export default function AssessorClaimDetails() {
           
           {/* Action Links */}
           <div className="flex flex-wrap gap-3">
-            <Link to={`/assessor/schedule-inspection/${claimId}`} className="px-5 py-2.5 border-2 border-primary text-primary rounded-xl font-black text-xs uppercase tracking-widest hover:bg-primary/5 transition-all flex items-center gap-2 shadow-sm">
-              <span className="material-symbols-outlined text-xl">calendar_month</span> Schedule
-            </Link>
             <Link to={`/assessor/start-inspection/${claimId}`} className="px-5 py-2.5 bg-primary text-primary-foreground rounded-xl font-black text-xs uppercase tracking-widest hover:brightness-110 transition-all flex items-center gap-2 shadow-lg shadow-primary/20">
               <span className="material-symbols-outlined text-xl">assignment</span> Start Inspection
-            </Link>
-            <Link to={`/repair-shop/${claimId}`} className="px-5 py-2.5 bg-card border-2 border-border text-foreground rounded-xl font-black text-xs uppercase tracking-widest hover:bg-muted transition-all flex items-center gap-2 shadow-sm">
-              <span className="material-symbols-outlined text-xl">build</span> Repair Shop
             </Link>
           </div>
         </div>
@@ -464,11 +458,18 @@ export default function AssessorClaimDetails() {
                             </div>
                           </div>
 
-                          {/* damageZones ("(scan)" whole-photo part-name
-                              guesses) intentionally not passed to DamagePanel
-                              below -- see its own comment. Only the trained
-                              detector's findings gate whether this renders. */}
-                          {result?.detections?.length > 0 ? (
+                          {/* damageZones ("(scan)" whole-photo part-name guesses) --
+                              re-enabled (2026-10-30). Previously hidden because the
+                              scan was confidently mislabeling parts at adjacent-panel
+                              boundaries (e.g. front bumper/headlight damage called
+                              "Left Headlamp" or "Front Left Fender") -- part_identifier.py's
+                              prompts now carry explicit boundary guidance for exactly
+                              those confusions (bumper vs fender vs headlamp/taillamp vs
+                              grille), confirmed fixing a live mislabeled claim. Gate on
+                              either source having findings, not detections alone --
+                              a photo where the scan found damage the trained detector
+                              missed was previously showing the "no damage" fallback. */}
+                          {(result?.detections?.length > 0 || result?.damage_zones?.length > 0) ? (
                             <div>
                               <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground mb-3 flex items-center gap-1.5">
                                 <span className="material-symbols-outlined text-sm text-primary">directions_car</span>
@@ -479,16 +480,10 @@ export default function AssessorClaimDetails() {
                                 photoId={photo.id}
                                 filename={photo.filename}
                                 detections={result.detections || []}
-                                // damageZones (the whole-photo vision-LLM part-name
-                                // scan, "(scan)" rows) intentionally not passed --
-                                // it's been confidently mislabeling parts (e.g.
-                                // "Left Headlamp" on a plain rear-bumper photo).
-                                // Showing only the trained detector's findings
-                                // (generic but accurate) until that's retrained
-                                // on a proper part-location taxonomy. The
-                                // underlying damage_zones data is untouched and
-                                // still feeds cost estimation/physics elsewhere --
-                                // this only turns off its display here.
+                                damageZones={result.damage_zones || []}
+                                unverifiedZones={result.unverified_damage_zones || []}
+                                vehicles={result.vehicles || []}
+                                collisionSummary={result.collision_summary}
                                 assessorId={localStorage.getItem("assessorId") || ""}
                                 existingDecisions={Object.fromEntries(
                                   damageDecisions
