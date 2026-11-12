@@ -1,30 +1,11 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-
-const DUMMY_ADMIN = { id: "ADMIN001", password: "admin123" };
+import { useRoleLogin } from "@/lib/useRoleLogin";
 
 export default function AdminLogin() {
   const navigate = useNavigate();
-  const [adminId, setAdminId] = useState("");
-  const [password, setPassword] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const { id: adminId, setId: setAdminId, password, setPassword, loading, error, notice, submit: handleSubmit } = useRoleLogin("admin");
   const [showPassword, setShowPassword] = useState(false);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoading(true);
-    setError("");
-    setTimeout(() => {
-      if (adminId.toUpperCase() === DUMMY_ADMIN.id && password === DUMMY_ADMIN.password) {
-        localStorage.setItem("adminId", adminId.toUpperCase());
-        navigate("/admin/dashboard");
-      } else {
-        setError("Invalid Admin ID or Password. Use ADMIN001 / admin123");
-      }
-      setLoading(false);
-    }, 500);
-  };
 
   return (
     <div className="relative flex min-h-screen w-full flex-col overflow-x-hidden bg-background">
@@ -67,6 +48,7 @@ export default function AdminLogin() {
             {error && (
               <div className="mb-4 p-3 rounded-lg bg-destructive/10 border border-destructive/20 text-destructive text-sm">{error}</div>
             )}
+            {notice && <p className="mb-4 p-3 rounded-lg bg-primary/10 text-primary text-sm" role="status">{notice}</p>}
             <form className="space-y-5" onSubmit={handleSubmit}>
               <div className="flex flex-col gap-2">
                 <label className="text-foreground text-sm font-semibold">Admin ID</label>
@@ -93,6 +75,7 @@ export default function AdminLogin() {
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     required
+                    autoComplete="current-password"
                   />
                   <button className="absolute right-3 text-muted-foreground hover:text-primary transition-colors" type="button" onClick={() => setShowPassword(!showPassword)}>
                     <span className="material-symbols-outlined text-[20px]">{showPassword ? "visibility_off" : "visibility"}</span>

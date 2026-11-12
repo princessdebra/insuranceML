@@ -1,24 +1,11 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { useRoleLogin } from "@/lib/useRoleLogin";
 
 export default function AssessorLogin() {
   const navigate = useNavigate();
-  const [assessorId, setAssessorId] = useState("");
-  const [password, setPassword] = useState("");
-  const [loading, setLoading] = useState(false);
+  const { id: assessorId, setId: setAssessorId, password, setPassword, loading, error, notice, submit: handleSubmit } = useRoleLogin("assessor");
   const [showPassword, setShowPassword] = useState(false);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoading(true);
-    // Simple login - store assessor info and navigate
-    localStorage.setItem("assessorId", assessorId.toUpperCase());
-    localStorage.setItem("assessorName", "Assessor");
-    setTimeout(() => {
-      setLoading(false);
-      navigate("/assessor/dashboard");
-    }, 500);
-  };
 
   return (
     <div className="relative flex min-h-screen w-full flex-col overflow-x-hidden bg-background">
@@ -58,6 +45,7 @@ export default function AssessorLogin() {
               <h2 className="text-foreground text-3xl font-bold mb-2">Assessor Portal</h2>
               <p className="text-muted-foreground text-sm">Secure access for authorized vehicle damage assessors.</p>
             </div>
+            {notice && <p className="mb-4 p-3 rounded-lg bg-primary/10 text-primary text-sm" role="status">{notice}</p>}
             <form className="space-y-5" onSubmit={handleSubmit}>
               <div className="flex flex-col gap-2">
                 <label className="text-foreground text-sm font-semibold">Assessor ID</label>
@@ -83,12 +71,15 @@ export default function AssessorLogin() {
                     type={showPassword ? "text" : "password"}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
+                    required
+                    autoComplete="current-password"
                   />
                   <button className="absolute right-3 text-muted-foreground hover:text-primary transition-colors" type="button" onClick={() => setShowPassword(!showPassword)}>
                     <span className="material-symbols-outlined text-[20px]">{showPassword ? "visibility_off" : "visibility"}</span>
                   </button>
                 </div>
               </div>
+              {error && <p className="text-destructive text-sm" role="alert">{error}</p>}
               <button
                 className="w-full bg-primary hover:bg-primary/90 text-primary-foreground font-bold py-4 rounded-lg shadow-lg shadow-primary/20 transition-all flex items-center justify-center gap-2 mt-4 disabled:opacity-50"
                 type="submit"

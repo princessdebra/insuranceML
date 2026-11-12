@@ -1,38 +1,11 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { getMemberDetails } from "@/lib/api";
+import { useRoleLogin } from "@/lib/useRoleLogin";
 
 export default function MemberLogin() {
   const navigate = useNavigate();
-  const [memberId, setMemberId] = useState("");
-  const [password, setPassword] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const { id: memberId, setId: setMemberId, password, setPassword, loading, error, notice, submit: handleSubmit } = useRoleLogin("member");
   const [showPassword, setShowPassword] = useState(false);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoading(true);
-    setError("");
-    try {
-      const id = memberId.toUpperCase().startsWith("MEM") ? memberId.toUpperCase() : memberId;
-      const data = await getMemberDetails(id);
-      
-      // The API returns { success: true, data: { member_id, name, ... } }
-      if (data.success && data.data) {
-        localStorage.setItem("memberId", data.data.member_id);
-        localStorage.setItem("memberName", data.data.name);
-        localStorage.setItem("memberData", JSON.stringify(data));
-        navigate("/member/dashboard");
-      } else {
-        setError("Invalid member ID. Please try again.");
-      }
-    } catch {
-      setError("Could not connect to server. Please try again.");
-    } finally {
-      setLoading(false);
-    }
-  };
 
   return (
     <div className="relative flex min-h-screen w-full flex-col overflow-x-hidden bg-background">
@@ -67,14 +40,15 @@ export default function MemberLogin() {
               <h2 className="text-foreground text-3xl font-bold mb-2">Welcome Back</h2>
               <p className="text-muted-foreground text-sm">Secure login for Claims Intelligence AI members in Kenya.</p>
             </div>
+            {notice && <p className="mb-4 p-3 rounded-lg bg-primary/10 text-primary text-sm" role="status">{notice}</p>}
             <form className="space-y-5" onSubmit={handleSubmit}>
               <div className="flex flex-col gap-2">
-                <label className="text-foreground text-sm font-semibold">Member ID or Email</label>
+                <label className="text-foreground text-sm font-semibold">Member ID</label>
                 <div className="relative">
                   <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground text-[20px]">person</span>
                   <input
                     className="w-full rounded-lg border border-border bg-background py-3 pl-10 pr-4 text-foreground focus:border-primary focus:ring-1 focus:ring-primary outline-none transition-all placeholder:text-muted-foreground"
-                    placeholder="e.g. MEM0001 or email@address.com"
+                    placeholder="e.g. MEM0001"
                     type="text"
                     value={memberId}
                     onChange={(e) => setMemberId(e.target.value)}
@@ -92,16 +66,18 @@ export default function MemberLogin() {
                     type={showPassword ? "text" : "password"}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
+                    required
+                    autoComplete="current-password"
                   />
                   <button className="absolute right-3 text-muted-foreground hover:text-primary transition-colors" type="button" onClick={() => setShowPassword(!showPassword)}>
                     <span className="material-symbols-outlined text-[20px]">{showPassword ? "visibility_off" : "visibility"}</span>
                   </button>
                 </div>
                 <div className="flex justify-end">
-                  <a className="text-primary text-xs font-semibold hover:underline" href="#">Forgot password?</a>
+                  <span className="text-muted-foreground text-xs">Forgot your password? Contact the claims desk to have it reset.</span>
                 </div>
               </div>
-              {error && <p className="text-destructive text-sm">{error}</p>}
+              {error && <p className="text-destructive text-sm" role="alert">{error}</p>}
               <button
                 className="w-full bg-primary hover:bg-primary/90 text-primary-foreground font-bold py-4 rounded-lg shadow-lg shadow-primary/20 transition-all flex items-center justify-center gap-2 mt-4 disabled:opacity-50"
                 type="submit"
