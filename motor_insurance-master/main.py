@@ -60,7 +60,8 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Request-ID"],
+    # Retry-After is not CORS-safelisted: without exposing it a cross-origin browser cannot read the lockout / rate-limit wait time.
+    expose_headers=["X-Request-ID", "Retry-After"],
 )
 app.add_middleware(hh.RequestIdMiddleware)
 hh.install_error_handlers(app)

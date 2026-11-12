@@ -91,6 +91,14 @@ def test_cors_allows_listed_origin_only(make_client):
     assert "access-control-allow-origin" not in bad.headers
 
 
+def test_cors_exposes_retry_after_and_request_id_to_browsers(make_client):
+    """Cross-origin JS can only read exposed response headers; the portals need both (lockout/429 wait time, support reference)."""
+    _, c = make_client()
+    r = c.get("/health", headers={"Origin": GOOD_ORIGIN})
+    exposed = {h.strip().lower() for h in r.headers["access-control-expose-headers"].split(",")}
+    assert {"retry-after", "x-request-id"} <= exposed
+
+
 def test_cors_wildcard_is_never_honoured(make_client):
     mod, c = make_client(CORS_ALLOW_ORIGINS="*")
     assert "*" not in mod.hh.cors_origins()
