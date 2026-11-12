@@ -32,11 +32,13 @@ import { hubWsUrl } from "@/lib/hub";
 import { __resetSessionForTests, getSnapshot, login, LoginError, logout, getAccessToken } from "@/lib/session";
 
 const raw = import.meta.env.VITE_OM_LIVE_STATE as string | undefined;
-const S = raw ? JSON.parse(raw) : null;
+// When the env var is absent the whole suite is skipped, but describe bodies still run at collection time: give them an empty object.
+const S = raw ? JSON.parse(raw) : ({} as Record<string, any>); // eslint-disable-line @typescript-eslint/no-explicit-any
+const LIVE = !!raw;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const store = globalThis as unknown as { sessionStorage: Storage; localStorage: Storage };
 
-describe.skipIf(!S)("live backend (enforce mode)", () => {
+describe.skipIf(!LIVE)("live backend (enforce mode)", () => {
   const redirects: string[] = [];
   const toasts: string[] = [];
   const realFetch = globalThis.fetch;
@@ -126,7 +128,7 @@ describe.skipIf(!S)("live backend (enforce mode)", () => {
       await asMember();
       const res = await apiFetch(url(`/api/member/${S.other_member}/claims`));
       expect(res.status).toBe(403);
-      expect(toasts.at(-1)).toMatch(/don't have permission/i);
+      expect(toasts[toasts.length - 1]).toMatch(/don't have permission/i);
       expect((await apiFetch(url(`/claim-status/${S.other_claim}`), { silent: true })).status).toBe(404);   // not even confirmed to exist
     });
 
@@ -174,14 +176,14 @@ describe.skipIf(!S)("live backend (enforce mode)", () => {
       await asMember();
       const res = await apiFetch(url(`/api/analysis/claim/${S.my_claim}/photos`), { method: "POST", body: fd(new Blob(["<html>nope</html>"], { type: "image/jpeg" }), "photo.jpg") });
       expect(res.status).toBe(415);
-      expect(toasts.at(-1)).toMatch(/unsupported file type/i);
+      expect(toasts[toasts.length - 1]).toMatch(/unsupported file type/i);
     });
     it("413 for a file over the limit, naming the limit", async () => {
       await asMember();
       const big = new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), new Uint8Array(11 * 1024 * 1024)], { type: "image/jpeg" });
       const res = await apiFetch(url(`/api/analysis/claim/${S.my_claim}/photos`), { method: "POST", body: fd(big, "huge.jpg") });
       expect(res.status).toBe(413);
-      expect(toasts.at(-1)).toMatch(/exceeds the \d+MB limit/);
+      expect(toasts[toasts.length - 1]).toMatch(/exceeds the \d+MB limit/);
     });
     it("a valid photo is accepted and gets a public_id", async () => {
       await asMember();

@@ -24,7 +24,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent          # deploy/
 ROOT = HERE.parent                              # backend directory
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
-PASSWORD = "Demo-Pass-1234"
+QA_SHARED_PW = "Demo-Pass-1234"   # shared by every seeded account on a DISPOSABLE local database; never used anywhere real
 
 tmp = Path(tempfile.mkdtemp(prefix="om_qa_"))
 os.chdir(tmp)                                    # the app opens ./claims_database.db: this one is disposable
@@ -82,10 +82,10 @@ conn.close()
 import auth  # noqa: E402
 import seed_auth_users  # noqa: E402
 
-created = seed_auth_users.run(PASSWORD)
+created = seed_auth_users.run(QA_SHARED_PW)
 auth.create_user("analyst", "ANLQA", "Temp-Pass-0001", "QA Forced Change", must_change=True)
-auth.create_user("member", "MEMLOCK", PASSWORD, "QA Lockout Target")
-auth.create_user("analyst", "ANLKILL", PASSWORD, "QA Session Kill Target")
+auth.create_user("member", "MEMLOCK", QA_SHARED_PW, "QA Lockout Target")
+auth.create_user("analyst", "ANLKILL", QA_SHARED_PW, "QA Session Kill Target")
 
 # real JPEGs as evidence: one on a claim owned by MEM001, one on someone else's claim
 from PIL import Image  # noqa: E402
@@ -99,7 +99,7 @@ other = next(r for r in rows if r["member_id"] != "MEM001")
 pid = db_manager.store_photo_file(claim_id=mine["claim_id"], filename="front.jpg", party="member", file_data=buf.getvalue(), content_type="image/jpeg")
 opid = db_manager.store_photo_file(claim_id=other["claim_id"], filename="other.jpg", party="member", file_data=buf.getvalue(), content_type="image/jpeg")
 state = {
-    "api": f"http://127.0.0.1:{PORT}", "password": PASSWORD, "tmp": str(tmp),
+    "api": f"http://127.0.0.1:{PORT}", "password": QA_SHARED_PW, "tmp": str(tmp),
     "member": "MEM001", "other_member": other["member_id"],
     "my_claim": mine["claim_id"], "other_claim": other["claim_id"],
     "my_assessor": assign.get(mine["claim_id"]), "other_claim_assessor": assign.get(other["claim_id"]),
