@@ -5,6 +5,7 @@ import AdminLayout from "@/layouts/AdminLayout";
 import { getAdminClaims, getAdminAnalyticsOverview, AdminAnalyticsOverview } from "@/lib/api";
 import OversightPanel from "@/components/OversightPanel";
 import LiveOperationsTable from "@/components/LiveOperationsTable";
+import { getSessionId } from "@/lib/session";
 
 export default function AdminDashboard() {
   const navigate = useNavigate();
@@ -22,7 +23,7 @@ export default function AdminDashboard() {
   const [overviewLoading, setOverviewLoading] = useState(true);
 
   useEffect(() => {
-    const adminId = localStorage.getItem("adminId");
+    const adminId = getSessionId("admin");
     if (!adminId) {
       navigate("/admin/login");
       return;
@@ -116,7 +117,7 @@ export default function AdminDashboard() {
     }
   };
 
-  const adminId = localStorage.getItem("adminId") || "Admin";
+  const adminId = getSessionId("admin") || "Admin";
 
   return (
     <AdminLayout>

@@ -2,20 +2,21 @@ import { useEffect, useState } from "react";
 import { Outlet, useNavigate } from "react-router-dom";
 import { HubProvider, useHub } from "./HubProvider";
 import { HubNotification } from "@/lib/hub";
+import { getSessionId } from "@/lib/session";
 
 // Layout routes: keep ONE live connection per signed-in role while the user
 // moves between pages of that portal.
 export const AnalystHub = () => (
-  <HubProvider role="analyst" userId={localStorage.getItem("analystId") || ""}><Outlet /></HubProvider>
+  <HubProvider role="analyst" userId={getSessionId("analyst") || ""}><Outlet /></HubProvider>
 );
 export const RepairShopHub = () => (
-  <HubProvider role="repair_shop" userId={localStorage.getItem("repairShopId") || ""}><Outlet /></HubProvider>
+  <HubProvider role="repair_shop" userId={getSessionId("repair_shop") || ""}><Outlet /></HubProvider>
 );
 export const SiuHub = () => (
-  <HubProvider role="siu" userId={localStorage.getItem("siuId") || ""}><Outlet /></HubProvider>
+  <HubProvider role="siu" userId={getSessionId("siu") || ""}><Outlet /></HubProvider>
 );
 export const AssessorHub = () => (
-  <HubProvider role="assessor" userId={localStorage.getItem("assessorId") || ""}>
+  <HubProvider role="assessor" userId={getSessionId("assessor") || ""}>
     <Outlet />
     <InspectionBanner />
   </HubProvider>

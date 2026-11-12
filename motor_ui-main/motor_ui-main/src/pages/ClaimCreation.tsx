@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import MemberLayout from "@/layouts/MemberLayout";
 import { createClaim, getMemberPolicies } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
+import { getSessionId } from "@/lib/session";
 
 export default function ClaimCreation() {
   const navigate = useNavigate();
@@ -13,7 +14,7 @@ export default function ClaimCreation() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    const memberId = localStorage.getItem("memberId");
+    const memberId = getSessionId("member");
     const cachedCoverage = localStorage.getItem("coverageResult");
 
     if (!memberId || !cachedCoverage) {
@@ -49,7 +50,7 @@ export default function ClaimCreation() {
     setLoading(true);
     setError("");
     const formData = JSON.parse(localStorage.getItem("coverageFormData") || "{}");
-    const memberId = localStorage.getItem("memberId") || "";
+    const memberId = getSessionId("member") || "";
 
     try {
       const result = await createClaim({

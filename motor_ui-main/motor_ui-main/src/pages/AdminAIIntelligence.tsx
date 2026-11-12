@@ -12,9 +12,11 @@ import {
   getAdminClaimDetails,
   getClaimRecipients, ClaimRecipient,
   aiDraftClaimMessage,
-  sendClaimMessage,
-  BASE_URL,
-} from "@/lib/api";
+  sendClaimMessage } from "@/lib/api";
+import { getSessionId } from "@/lib/session";
+import { AuthImage } from "@/components/AuthMedia";
+import { openProtectedFile } from "@/lib/protectedFiles";
+import { photoFilePath } from "@/lib/api";
 
 /**
  * Lightweight claim picker -- admins don't have claim IDs memorized, so
@@ -132,7 +134,7 @@ export default function AdminAIIntelligence() {
   const [reviewPrefill, setReviewPrefill] = useState<ReviewPrefill | null>(null);
 
   useEffect(() => {
-    const adminId = localStorage.getItem("adminId");
+    const adminId = getSessionId("admin");
     if (!adminId) navigate("/admin/login");
   }, [navigate]);
 
@@ -722,7 +724,7 @@ function AssessmentReviewTab({
                 onClick={() => { setActivePhotoIdx(i); setZoom(1); }}
                 className={`shrink-0 rounded-lg overflow-hidden border-2 transition-all ${i === activePhotoIdx ? "border-primary" : "border-transparent opacity-70 hover:opacity-100"}`}
               >
-                <img src={`${BASE_URL}/api/analysis/photos/${p.id}/file`} alt={p.filename} className="size-16 object-cover" />
+                <AuthImage path={photoFilePath(p)} alt={p.filename} className="size-16 object-cover" />
               </button>
             ))}
           </div>
@@ -737,7 +739,8 @@ function AssessmentReviewTab({
               <span className="material-symbols-outlined text-[16px]">fullscreen</span>Fullscreen
             </button>
             {activePhoto && (
-              <a href={`${BASE_URL}/api/analysis/photos/${activePhoto.id}/file`} download={activePhoto.filename} className="flex items-center gap-1.5 px-3 py-1.5 bg-card border border-border rounded-lg text-xs font-bold hover:bg-muted transition-colors">
+              <a href="#"
+ onClick={(e) => { e.preventDefault(); openProtectedFile(photoFilePath(activePhoto), { download: activePhoto.filename }); }} className="flex items-center gap-1.5 px-3 py-1.5 bg-card border border-border rounded-lg text-xs font-bold hover:bg-muted transition-colors">
                 <span className="material-symbols-outlined text-[16px]">download</span>Download
               </a>
             )}
@@ -761,7 +764,7 @@ function AssessmentReviewTab({
               </div>
               {activePhoto && (
                 <div className="overflow-auto max-h-[600px]">
-                  <img src={`${BASE_URL}/api/analysis/photos/${activePhoto.id}/file`} alt="original" className="w-full h-auto origin-top-left" style={{ transform: `scale(${zoom})` }} />
+                  <AuthImage path={photoFilePath(activePhoto)} alt="original" className="w-full h-auto origin-top-left" style={{ transform: `scale(${zoom})` }} />
                 </div>
               )}
             </div>
@@ -774,7 +777,7 @@ function AssessmentReviewTab({
               {activePhoto && (
                 <div className="overflow-auto max-h-[600px]">
                   <div style={{ transform: `scale(${zoom})`, transformOrigin: "top left" }}>
-                    <AnnotatedPhoto photoId={activePhoto.id} findings={filteredActiveFindings} />
+                    <AnnotatedPhoto photoId={activePhoto.public_id ?? activePhoto.id} findings={filteredActiveFindings} />
                   </div>
                 </div>
               )}
@@ -911,7 +914,7 @@ function RiskBreakdownBars({ rb }: { rb: any }) {
   );
 }
 
-function AnnotatedPhoto({ photoId, findings }: { photoId: number; findings: any[] }) {
+function AnnotatedPhoto({ photoId, findings }: { photoId: number | string; findings: any[] }) {
   // Detector bboxes are stored in raw original-image pixel coordinates, not
   // a fraction -- they need the image's actual natural dimensions to
   // convert into the SVG's 0-100 viewBox space (same pattern DamagePanel
@@ -920,8 +923,8 @@ function AnnotatedPhoto({ photoId, findings }: { photoId: number; findings: any[
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
   return (
     <div className="relative inline-block w-full">
-      <img
-        src={`${BASE_URL}/api/analysis/photos/${photoId}/file`}
+      <AuthImage
+        path={photoFilePath(photoId)}
         alt="annotated"
         className="w-full h-auto block"
         onLoad={(e) => {

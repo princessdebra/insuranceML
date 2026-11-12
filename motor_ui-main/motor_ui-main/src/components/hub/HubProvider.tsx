@@ -1,5 +1,6 @@
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { fetchWsTicket } from "@/lib/authApi";
 import { HubNotification, HubRole, hubWsUrl, listNotifications, markNotificationsRead } from "@/lib/hub";
 
 // One live socket per signed-in user (analyst / repair shop / assessor). Chat
@@ -58,9 +59,25 @@ export function HubProvider({ role, userId, children }: { role: HubRole; userId:
     let ping: ReturnType<typeof setInterval>;
     refresh();
 
-    const open = () => {
+    const scheduleReconnect = () => {
       if (stopped) return;
-      const ws = new WebSocket(hubWsUrl(role, userId));
+      retry += 1;
+      timer = setTimeout(open, Math.min(15000, 1000 * 2 ** Math.min(retry, 4)));
+    };
+
+    // Every (re)connect first gets a fresh one-time ticket: a ticket works once and expires after ~60 s, so a dropped
+    // socket can never be re-opened with the old one. The server takes identity from the ticket, not from the URL.
+    const open = async () => {
+      if (stopped) return;
+      let ticket: string;
+      try {
+        ticket = await fetchWsTicket();
+      } catch {
+        scheduleReconnect(); // session problems are handled by the API client (redirect to login); network ones just retry
+        return;
+      }
+      if (stopped) return;
+      const ws = new WebSocket(hubWsUrl(role, userId, ticket));
       wsRef.current = ws;
       ws.onopen = () => {
         retry = 0;
@@ -83,13 +100,11 @@ export function HubProvider({ role, userId, children }: { role: HubRole; userId:
       ws.onclose = () => {
         clearInterval(ping);
         setConnected(false);
-        if (stopped) return;
-        retry += 1;
-        timer = setTimeout(open, Math.min(15000, 1000 * 2 ** Math.min(retry, 4)));
+        scheduleReconnect();
       };
       ws.onerror = () => ws.close();
     };
-    open();
+    void open();
     return () => {
       stopped = true;
       clearTimeout(timer);

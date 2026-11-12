@@ -1,6 +1,8 @@
 import { ReactNode, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import NotificationBell from "@/components/hub/NotificationBell";
+import { ROLE_LOGIN } from "@/lib/roles";
+import { getSessionId, getSessionName, logout } from "@/lib/session";
 
 interface AssessorLayoutProps {
   children: ReactNode;
@@ -17,8 +19,8 @@ const navItems = [
 export default function AssessorLayout({ children, assessorName, assessorId }: AssessorLayoutProps) {
   const location = useLocation();
   const navigate = useNavigate();
-  const name = assessorName || localStorage.getItem("assessorName") || "Assessor";
-  const id = assessorId || localStorage.getItem("assessorId") || "";
+  const name = assessorName || getSessionName("assessor") || "Assessor";
+  const id = assessorId || getSessionId("assessor") || "";
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   return (
@@ -81,9 +83,7 @@ export default function AssessorLayout({ children, assessorName, assessorId }: A
         <div className="mt-auto p-6 pt-0">
           <button
             onClick={() => {
-              localStorage.removeItem("assessorId");
-              localStorage.removeItem("assessorName");
-              navigate("/");
+              logout().then(() => navigate(ROLE_LOGIN["assessor"]));
             }}
             className="flex items-center gap-3 w-full px-3 py-2 text-muted-foreground hover:text-destructive transition-colors"
           >

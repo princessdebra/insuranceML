@@ -1,5 +1,7 @@
 import { ReactNode, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
+import { ROLE_LOGIN } from "@/lib/roles";
+import { getSessionId, logout } from "@/lib/session";
 
 interface AdminLayoutProps {
   children: ReactNode;
@@ -14,7 +16,7 @@ const navItems = [
 export default function AdminLayout({ children }: AdminLayoutProps) {
   const location = useLocation();
   const navigate = useNavigate();
-  const adminId = localStorage.getItem("adminId") || "ADMIN";
+  const adminId = getSessionId("admin") || "";
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   return (
@@ -75,8 +77,7 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
         <div className="mt-auto p-6 pt-0">
           <button
             onClick={() => {
-              localStorage.removeItem("adminId");
-              navigate("/");
+              logout().then(() => navigate(ROLE_LOGIN["admin"]));
             }}
             className="flex items-center gap-3 w-full px-3 py-2 text-muted-foreground hover:text-destructive transition-colors"
           >

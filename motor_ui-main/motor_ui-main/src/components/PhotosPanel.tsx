@@ -1,7 +1,10 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { getClaimPhotos, addClaimPhotos, ClaimPhoto, BASE_URL } from "@/lib/api";
+import { getClaimPhotos, addClaimPhotos, ClaimPhoto } from "@/lib/api";
+import { AuthImage } from "@/components/AuthMedia";
+import { openProtectedFile } from "@/lib/protectedFiles";
+import { photoFilePath } from "@/lib/api";
 
 /**
  * View photos already on a claim and add more -- the original submission
@@ -59,13 +62,12 @@ export default function PhotosPanel({
           {photos.map((p) => (
             <a
               key={p.id}
-              href={`${BASE_URL}/api/analysis/photos/${p.id}/file`}
-              target="_blank"
-              rel="noopener noreferrer"
+              href="#"
+              onClick={(e) => { e.preventDefault(); openProtectedFile(photoFilePath(p)); }}
               className="group relative aspect-square rounded-xl overflow-hidden border border-border block"
             >
-              <img
-                src={`${BASE_URL}/api/analysis/photos/${p.id}/file`}
+              <AuthImage
+                path={photoFilePath(p)}
                 alt={p.filename}
                 className="w-full h-full object-cover group-hover:opacity-80 transition-opacity"
               />

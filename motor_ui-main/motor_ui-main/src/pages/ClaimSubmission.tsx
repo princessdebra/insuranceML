@@ -5,6 +5,7 @@ import { submitMemberClaim } from "@/lib/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { getSessionId } from "@/lib/session";
 
 export default function ClaimSubmission() {
   const navigate = useNavigate();
@@ -30,7 +31,7 @@ export default function ClaimSubmission() {
   const handleSubmit = async () => {
     setLoading(true);
     setError("");
-    const memberId = localStorage.getItem("memberId") || "";
+    const memberId = getSessionId("member") || "";
     const formData = JSON.parse(localStorage.getItem("coverageFormData") || "{}");
     
     try {
@@ -49,8 +50,6 @@ export default function ClaimSubmission() {
         localStorage.removeItem("coverageResult");
         localStorage.removeItem("coverageFormData");
         localStorage.removeItem("claimResult");
-        // Keep member session but refresh data if needed
-        localStorage.removeItem("memberData");
         
         setSuccessData(result);
       } else {

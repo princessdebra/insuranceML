@@ -18,7 +18,8 @@ import CargoTemperatureChart from "./CargoTemperatureChart";
 import SpeedVerificationPanel from "./SpeedVerificationPanel";
 import ReviewerChecklist from "./ReviewerChecklist";
 import MarineReconstructionReport from "./MarineReconstructionReport";
-import { BASE_URL } from "@/lib/api";
+import { AuthVideo } from "@/components/AuthMedia";
+import { simulationVideoPath } from "@/lib/api";
 
 // Human-readable label for a data_sources value. Never surface the raw
 // backend tag (e.g. "llm_extracted") or a vendor name -- this is
@@ -135,11 +136,11 @@ export default function PhysicsReconstructionViewer({
         <SpeedVerificationPanel physics={physics} />
         {physics.simulation_video_path && (
           <div className="rounded-2xl border border-border bg-card shadow-sm overflow-hidden">
-            <video
+            <AuthVideo
               key={`${claimId}-video`}
               controls
               className="w-full aspect-video bg-black"
-              src={`${BASE_URL}/api/analysis/claims/${claimId}/simulation-video`}
+              path={simulationVideoPath(claimId)}
             />
           </div>
         )}
@@ -162,11 +163,11 @@ export default function PhysicsReconstructionViewer({
     return (
       <div className="space-y-4">
         <div className="rounded-2xl border border-border bg-card shadow-sm overflow-hidden">
-          <video
+          <AuthVideo
             key={`${claimId}-video`}
             controls
             className="w-full aspect-video bg-black"
-            src={`${BASE_URL}/api/analysis/claims/${claimId}/simulation-video`}
+            path={simulationVideoPath(claimId)}
           />
         </div>
         <EvidencePanel physics={physics} />

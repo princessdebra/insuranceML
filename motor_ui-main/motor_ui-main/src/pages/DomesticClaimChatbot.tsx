@@ -10,6 +10,7 @@ import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { format } from "date-fns";
 import { useSpeechToText } from "@/hooks/useSpeechToText";
+import { getSessionId, getSessionName } from "@/lib/session";
 
 // Domestic Package claimant intake -- the same conversational-agent shape as
 // ClaimChatbot.tsx (streaming bot messages, structured follow-ups after the
@@ -102,8 +103,8 @@ export default function DomesticClaimChatbot() {
   const navigate = useNavigate();
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const memberId = localStorage.getItem("memberId") || "";
-  const memberName = localStorage.getItem("memberName") || "Member";
+  const memberId = getSessionId("member") || "";
+  const memberName = getSessionName("member") || "Member";
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [step, setStep] = useState("START");

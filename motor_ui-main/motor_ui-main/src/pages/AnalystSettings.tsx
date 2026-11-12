@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import AnalystLayout from "@/layouts/AnalystLayout";
 import { getBusinessRulesConfig, updateBusinessRulesConfig, BusinessRuleConfigField, getAssessorCapacity, updateAssessorCapacity, AssessorCapacityRow } from "@/lib/api";
+import { getSessionId } from "@/lib/session";
 
 // Same business-rule threshold config as AdminSettings.tsx (same backend
 // endpoints, not admin-exclusive at the API level) -- an analyst reviewing
@@ -24,7 +25,7 @@ export default function AnalystSettings() {
   const [assessorError, setAssessorError] = useState("");
 
   useEffect(() => {
-    const analystId = localStorage.getItem("analystId");
+    const analystId = getSessionId("analyst");
     if (!analystId) {
       navigate("/analyst/login");
       return;
@@ -72,7 +73,7 @@ export default function AnalystSettings() {
   useEffect(loadAssessors, []);
 
   const saveAssessorCapacity = async (assessor: AssessorCapacityRow) => {
-    const analystId = localStorage.getItem("analystId") || "ANALYST";
+    const analystId = getSessionId("analyst") || "";
     const raw = assessorDraft[assessor.assessor_id];
     const num = Number(raw);
     if (raw === "" || Number.isNaN(num) || num < 1) {
@@ -106,7 +107,7 @@ export default function AnalystSettings() {
   const groups = Array.from(new Set(fields.map((f) => f.group)));
 
   const saveField = async (field: BusinessRuleConfigField) => {
-    const analystId = localStorage.getItem("analystId") || "ANALYST";
+    const analystId = getSessionId("analyst") || "";
     const raw = draft[field.key];
     const num = Number(raw);
     if (raw === "" || Number.isNaN(num)) {
@@ -132,7 +133,7 @@ export default function AnalystSettings() {
   };
 
   const resetField = async (field: BusinessRuleConfigField) => {
-    const analystId = localStorage.getItem("analystId") || "ANALYST";
+    const analystId = getSessionId("analyst") || "";
     setSaving(field.key);
     try {
       const res = await updateBusinessRulesConfig({ [field.key]: null }, analystId);

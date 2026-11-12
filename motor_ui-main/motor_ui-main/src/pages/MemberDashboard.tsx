@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import MemberLayout from "@/layouts/MemberLayout";
 import { getMemberDetails } from "@/lib/api";
+import { getSessionId } from "@/lib/session";
 
 export default function MemberDashboard() {
   const navigate = useNavigate();
@@ -9,15 +10,9 @@ export default function MemberDashboard() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const memberId = localStorage.getItem("memberId");
+    const memberId = getSessionId("member");
     if (!memberId) {
       navigate("/member/login");
-      return;
-    }
-    const cached = localStorage.getItem("memberData");
-    if (cached) {
-      setData(JSON.parse(cached));
-      setLoading(false);
       return;
     }
     getMemberDetails(memberId)

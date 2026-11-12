@@ -13,6 +13,7 @@ import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { format } from "date-fns";
 import { useSpeechToText } from "@/hooks/useSpeechToText";
+import { getSessionId, getSessionName } from "@/lib/session";
 
 // Marine claimant intake -- member self-service equivalent of
 // AnalystMarineClaimForm.tsx (which stays as the phone/email-intake channel
@@ -147,8 +148,8 @@ export default function MarineClaimChatbot() {
   const navigate = useNavigate();
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const memberId = localStorage.getItem("memberId") || "";
-  const memberName = localStorage.getItem("memberName") || "Member";
+  const memberId = getSessionId("member") || "";
+  const memberName = getSessionName("member") || "Member";
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [step, setStep] = useState("START");

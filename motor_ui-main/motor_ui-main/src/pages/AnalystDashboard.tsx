@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import AnalystLayout from "@/layouts/AnalystLayout";
 import PremiumSelect from "@/components/PremiumSelect";
 import { getAnalystClaims, listAllClaims, ClaimListEntry } from "@/lib/api";
+import { getSessionId, getSessionName } from "@/lib/session";
 
 export default function AnalystDashboard() {
   const navigate = useNavigate();
@@ -17,7 +18,7 @@ export default function AnalystDashboard() {
   const [selectedClaimId, setSelectedClaimId] = useState("");
 
   useEffect(() => {
-    const analystId = localStorage.getItem("analystId");
+    const analystId = getSessionId("analyst");
     if (!analystId) { navigate("/analyst/login"); return; }
     getAnalystClaims(analystId).then((d) => { setData(d); setLoading(false); }).catch(() => setLoading(false));
     listAllClaims().then((d) => setAllClaims(d.claims || [])).catch(() => {});
@@ -33,7 +34,7 @@ export default function AnalystDashboard() {
 
   useEffect(() => {
     if (!hasPendingClaims) return;
-    const analystId = localStorage.getItem("analystId");
+    const analystId = getSessionId("analyst");
     if (!analystId) return;
     const interval = setInterval(() => {
       getAnalystClaims(analystId).then((d) => setData(d)).catch(() => {});
@@ -86,7 +87,7 @@ export default function AnalystDashboard() {
                 <span className="material-symbols-outlined text-sm">call</span>
                 Phone-In Claims Desk
               </span>
-              <h2 className="text-2xl md:text-3xl font-black text-primary-foreground mb-2">Welcome back, {localStorage.getItem("analystName") || "Analyst"}</h2>
+              <h2 className="text-2xl md:text-3xl font-black text-primary-foreground mb-2">Welcome back, {getSessionName("analyst") || "Analyst"}</h2>
               <p className="text-white/80 text-sm max-w-lg">Take a claim over the phone and file it on the member's behalf — same AI-powered intake as the self-service app.</p>
             </div>
             <Link

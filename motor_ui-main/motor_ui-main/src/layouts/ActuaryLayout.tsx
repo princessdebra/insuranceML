@@ -1,5 +1,7 @@
 import { ReactNode, useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
+import { ROLE_LOGIN } from "@/lib/roles";
+import { getSessionId, getSessionName, logout } from "@/lib/session";
 
 const navItems = [{ label: "Claims reserving", icon: "account_balance", path: "/actuary/reserving" }];
 
@@ -7,8 +9,8 @@ const navItems = [{ label: "Claims reserving", icon: "account_balance", path: "/
 export default function ActuaryLayout({ children }: { children: ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const id = localStorage.getItem("actuaryId") || "";
-  const name = localStorage.getItem("actuaryName") || "Reserving actuary";
+  const id = getSessionId("actuary") || "";
+  const name = getSessionName("actuary") || "Reserving actuary";
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   useEffect(() => { if (!id) navigate("/actuary/login", { replace: true }); }, [id, navigate]);
 
@@ -35,7 +37,7 @@ export default function ActuaryLayout({ children }: { children: ReactNode }) {
           </nav>
         </div>
         <div className="mt-auto p-6 pt-0">
-          <button onClick={() => { localStorage.removeItem("actuaryId"); localStorage.removeItem("actuaryName"); navigate("/"); }} className="flex items-center gap-3 w-full px-3 py-2 text-muted-foreground hover:text-destructive transition-colors">
+          <button onClick={() => { logout().then(() => navigate(ROLE_LOGIN["actuary"])); }} className="flex items-center gap-3 w-full px-3 py-2 text-muted-foreground hover:text-destructive transition-colors">
             <span className="material-symbols-outlined text-[20px]">logout</span><span className="text-sm font-medium">Logout</span>
           </button>
         </div>

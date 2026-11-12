@@ -7,6 +7,7 @@ import {
   adequacy, AdequacyReport, Coverage, COVERAGE_LABEL, COVERAGES, getAudit, getConfig, getInflation, importPartsCsv, importPremiumCsv, kes, methodsReport,
   MethodsReport, monitoring, MonitoringReport, monthlyReport, MonthlyReport, pct, putConfig, seedSample, selectMethod, setElr, takeSnapshot, triangle, TriangleView, whoami,
 } from "@/lib/reserving";
+import { getSessionId } from "@/lib/session";
 
 // Motor reserving dashboard: what has been paid, what is expected to be paid, what the actuarial methods say the
 // reserve should be, whether the book is drifting, and whether past estimates held up.
@@ -27,7 +28,7 @@ const prevMonth = () => { const d = new Date(); d.setMonth(d.getMonth() - 1); re
 
 export default function ReservingDashboard({ portal = "analyst" }: { portal?: "analyst" | "actuary" }) {
   const Layout = portal === "actuary" ? ActuaryLayout : AnalystLayout;
-  const userId = (portal === "actuary" ? localStorage.getItem("actuaryId") : localStorage.getItem("analystId")) || "";
+  const userId = (portal === "actuary" ? getSessionId("actuary") : getSessionId("analyst")) || "";
   const [role, setRole] = useState<"actuary" | "adjuster" | null>(null);
   const [tab, setTab] = useState<TabId>("overview");
   useEffect(() => { if (userId) whoami(userId).then((r) => setRole(r.role)).catch(() => undefined); }, [userId]);

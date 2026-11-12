@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import AdminLayout from "@/layouts/AdminLayout";
-import { getClaimFullReport, getSimulationStatus, explainRiskScore, AiInvestigationSummary, BASE_URL } from "@/lib/api";
+import { getClaimFullReport, getSimulationStatus, explainRiskScore, AiInvestigationSummary } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Button } from "@/components/ui/button";
 import PhysicsReconstructionViewer from "@/components/reconstruction/PhysicsReconstructionViewer";
+import { getSessionId } from "@/lib/session";
+import { openProtectedFile } from "@/lib/protectedFiles";
+import { documentFilePath } from "@/lib/api";
 
 export default function AdminClaimReport() {
   const { claimId } = useParams();
@@ -29,7 +32,7 @@ export default function AdminClaimReport() {
   const decisionPanelRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!localStorage.getItem("adminId")) {
+    if (!getSessionId("admin")) {
       navigate("/admin/login");
       return;
     }
@@ -1202,9 +1205,8 @@ export default function AdminClaimReport() {
                                   {confidence}% confidence
                                 </Badge>
                                 <a
-                                  href={`${BASE_URL}/api/analysis/documents/${doc.id}/file`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
+                                  href="#"
+                                  onClick={(e) => { e.preventDefault(); openProtectedFile(documentFilePath(doc)); }}
                                   title="View original document"
                                   className="text-muted-foreground hover:text-primary transition-colors"
                                 >

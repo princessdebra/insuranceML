@@ -3,6 +3,8 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import NotificationBell from "@/components/hub/NotificationBell";
 import { useOptionalHub } from "@/components/hub/HubProvider";
 import { listThreads } from "@/lib/hub";
+import { ROLE_LOGIN } from "@/lib/roles";
+import { getSessionId, getSessionName, logout } from "@/lib/session";
 
 interface AnalystLayoutProps {
   children: ReactNode;
@@ -24,8 +26,8 @@ const navItems = [
 export default function AnalystLayout({ children, analystName, analystId }: AnalystLayoutProps) {
   const location = useLocation();
   const navigate = useNavigate();
-  const name = analystName || localStorage.getItem("analystName") || "Claims Analyst";
-  const id = analystId || localStorage.getItem("analystId") || "";
+  const name = analystName || getSessionName("analyst") || "Claims Analyst";
+  const id = analystId || getSessionId("analyst") || "";
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const hub = useOptionalHub();
   const [chatUnread, setChatUnread] = useState(0);
@@ -99,9 +101,7 @@ export default function AnalystLayout({ children, analystName, analystId }: Anal
         <div className="shrink-0 border-t border-border p-4">
           <button
             onClick={() => {
-              localStorage.removeItem("analystId");
-              localStorage.removeItem("analystName");
-              navigate("/");
+              logout().then(() => navigate(ROLE_LOGIN["analyst"]));
             }}
             className="flex items-center gap-3 w-full px-3 py-2 text-muted-foreground hover:text-destructive transition-colors"
           >

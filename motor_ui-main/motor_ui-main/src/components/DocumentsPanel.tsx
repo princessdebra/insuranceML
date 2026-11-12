@@ -2,7 +2,9 @@ import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { correctDocumentField, uploadDocument, BASE_URL } from "@/lib/api";
+import { correctDocumentField, uploadDocument } from "@/lib/api";
+import { openProtectedFile } from "@/lib/protectedFiles";
+import { documentFilePath } from "@/lib/api";
 
 const DOCUMENT_TYPES: { value: "police_abstract" | "id_document" | "garage_quote" | "other"; label: string }[] = [
   { value: "police_abstract", label: "Police Abstract" },
@@ -13,6 +15,7 @@ const DOCUMENT_TYPES: { value: "police_abstract" | "id_document" | "garage_quote
 
 type DocumentRecord = {
   id: number;
+  public_id?: string | null;
   party: string;
   document_type: string;
   filename: string;
@@ -110,7 +113,7 @@ export default function DocumentsPanel({
           ? v.split(",").map((s) => s.trim()).filter(Boolean)
           : v;
       });
-      const res = await correctDocumentField({ documentId: doc.id, correctedFields, correctedBy: correctorId });
+      const res = await correctDocumentField({ documentId: doc.public_id ?? doc.id, correctedFields, correctedBy: correctorId });
       if (res.success) {
         setEditingId(null);
         setDraft({});
@@ -202,9 +205,8 @@ export default function DocumentsPanel({
                   {confidence}% confidence
                 </Badge>
                 <a
-                  href={`${BASE_URL}/api/analysis/documents/${doc.id}/file`}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                  href="#"
+                  onClick={(e) => { e.preventDefault(); openProtectedFile(documentFilePath(doc)); }}
                   title="View original document"
                   className="text-muted-foreground hover:text-primary transition-colors"
                 >

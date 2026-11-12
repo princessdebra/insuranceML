@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import RepairShopLayout from "@/layouts/RepairShopLayout";
 import { useOptionalHub } from "@/components/hub/HubProvider";
 import { Appointment, formatSlot, getShop, listAppointments, RepairShop, setShopAvailability } from "@/lib/hub";
+import { getSessionId } from "@/lib/session";
 
 const STATUS: Record<string, { label: string; cls: string }> = {
   awaiting_shop: { label: "Needs your reply", cls: "bg-amber-100 text-amber-800 border-amber-200" },
@@ -11,7 +12,7 @@ const STATUS: Record<string, { label: string; cls: string }> = {
 };
 
 export default function RepairShopDashboard() {
-  const id = localStorage.getItem("repairShopId") || "";
+  const id = getSessionId("repair_shop") || "";
   const hub = useOptionalHub();
   const [shop, setShop] = useState<RepairShop | null>(null);
   const [appts, setAppts] = useState<Appointment[]>([]);

@@ -3,6 +3,8 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import NotificationBell from "@/components/hub/NotificationBell";
 import { useOptionalHub } from "@/components/hub/HubProvider";
 import { listThreads } from "@/lib/hub";
+import { ROLE_LOGIN } from "@/lib/roles";
+import { getSessionId, getSessionName, logout } from "@/lib/session";
 
 const navItems = [
   { label: "Dashboard", icon: "dashboard", path: "/repair-shop/dashboard" },
@@ -12,8 +14,8 @@ const navItems = [
 export default function RepairShopLayout({ children }: { children: ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const id = localStorage.getItem("repairShopId") || "";
-  const name = localStorage.getItem("repairShopName") || "Repair shop";
+  const id = getSessionId("repair_shop") || "";
+  const name = getSessionName("repair_shop") || "Repair shop";
   const hub = useOptionalHub();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [unread, setUnread] = useState(0);
@@ -60,7 +62,7 @@ export default function RepairShopLayout({ children }: { children: ReactNode }) 
           </nav>
         </div>
         <div className="mt-auto p-6 pt-0">
-          <button onClick={() => { localStorage.removeItem("repairShopId"); localStorage.removeItem("repairShopName"); navigate("/"); }}
+          <button onClick={() => { logout().then(() => navigate(ROLE_LOGIN["repair_shop"])); }}
             className="flex items-center gap-3 w-full px-3 py-2 text-muted-foreground hover:text-destructive transition-colors">
             <span className="material-symbols-outlined text-[20px]">logout</span><span className="text-sm font-medium">Logout</span>
           </button>

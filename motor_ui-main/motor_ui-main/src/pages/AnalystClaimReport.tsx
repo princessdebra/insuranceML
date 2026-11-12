@@ -5,13 +5,17 @@ import SiuLayout from "@/layouts/SiuLayout";
 import { escalateToSiu } from "@/lib/hub";
 import RepairShopAssignment from "@/components/hub/RepairShopAssignment";
 import ClaimReservePanel from "@/components/reserving/ClaimReservePanel";
-import { getClaimFullReport, getSimulationStatus, getClaimDecision, recordClaimDecision, explainRiskScore, getAdminClaimDetails, AiInvestigationSummary, BASE_URL } from "@/lib/api";
+import { getClaimFullReport, getSimulationStatus, getClaimDecision, recordClaimDecision, explainRiskScore, getAdminClaimDetails, AiInvestigationSummary } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Button } from "@/components/ui/button";
 import PhysicsReconstructionViewer from "@/components/reconstruction/PhysicsReconstructionViewer";
 import DamagePanel from "@/components/DamagePanel";
+import { getSessionId } from "@/lib/session";
+import { AuthImage } from "@/components/AuthMedia";
+import { openProtectedFile } from "@/lib/protectedFiles";
+import { documentFilePath, photoFilePath } from "@/lib/api";
 
 export default function AnalystClaimReport({ portal = "analyst" }: { portal?: "analyst" | "siu" }) {
   const { claimId } = useParams();
@@ -66,7 +70,7 @@ export default function AnalystClaimReport({ portal = "analyst" }: { portal?: "a
     setSubmittingDecision(true);
     setDecisionError("");
     try {
-      const analystId = (portal === "siu" ? localStorage.getItem("siuId") : localStorage.getItem("analystId")) || "analyst";
+      const analystId = (portal === "siu" ? getSessionId("siu") : getSessionId("analyst")) || "";
       const res = await recordClaimDecision({
         claim_id: claimId,
         decision: decisionAction,
@@ -91,7 +95,7 @@ export default function AnalystClaimReport({ portal = "analyst" }: { portal?: "a
   };
 
   useEffect(() => {
-    if (!localStorage.getItem(portal === "siu" ? "siuId" : "analystId")) {
+    if (!getSessionId(portal === "siu" ? "siu" : "analyst")) {
       navigate(portal === "siu" ? "/siu/login" : "/analyst/login");
       return;
     }
@@ -413,7 +417,7 @@ export default function AnalystClaimReport({ portal = "analyst" }: { portal?: "a
     if (!claimId || escalating) return;
     setEscalating(true);
     setEscalateError("");
-    const analystId = localStorage.getItem("analystId") || "analyst";
+    const analystId = getSessionId("analyst") || "";
     const reasons = rankedReasons.map((r: any) => ({ severity: r.severity, source: r.source, message: r.message }));
     try {
       await recordClaimDecision({
@@ -1344,9 +1348,10 @@ export default function AnalystClaimReport({ portal = "analyst" }: { portal?: "a
                             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-border">
                               <div className="flex items-center gap-3">
                                 {photo.id ? (
-                                  <a href={`${BASE_URL}/api/analysis/photos/${photo.id}/file`} target="_blank" rel="noopener noreferrer">
-                                    <img
-                                      src={`${BASE_URL}/api/analysis/photos/${photo.id}/file`}
+                                  <a href="#"
+ onClick={(e) => { e.preventDefault(); openProtectedFile(photoFilePath(photo)); }}>
+                                    <AuthImage
+                                      path={photoFilePath(photo)}
                                       alt={photo.filename}
                                       className="size-14 rounded-lg object-cover border border-border hover:opacity-80 transition-opacity"
                                     />
@@ -1373,14 +1378,14 @@ export default function AnalystClaimReport({ portal = "analyst" }: { portal?: "a
                             {(result?.detections?.length > 0 || result?.damage_zones?.length > 0) ? (
                               <DamagePanel
                                 claimId={claimId || ""}
-                                photoId={photo.id}
+                                photoId={photo.public_id ?? photo.id}
                                 filename={photo.filename}
                                 detections={result.detections || []}
                                 damageZones={result.damage_zones || []}
                                 unverifiedZones={result.unverified_damage_zones || []}
                                 vehicles={result.vehicles || []}
                                 collisionSummary={result.collision_summary}
-                                assessorId={localStorage.getItem("analystId") || ""}
+                                assessorId={getSessionId("analyst") || ""}
                                 existingDecisions={Object.fromEntries(
                                   (photoDetails?.damage_decisions || [])
                                     .filter((d: any) => d.filename === photo.filename)
@@ -1560,9 +1565,8 @@ export default function AnalystClaimReport({ portal = "analyst" }: { portal?: "a
                                   {confidence}% confidence
                                 </Badge>
                                 <a
-                                  href={`${BASE_URL}/api/analysis/documents/${doc.id}/file`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
+                                  href="#"
+                                  onClick={(e) => { e.preventDefault(); openProtectedFile(documentFilePath(doc)); }}
                                   title="View original document"
                                   className="text-muted-foreground hover:text-primary transition-colors"
                                 >

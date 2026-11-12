@@ -3,14 +3,16 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import NotificationBell from "@/components/hub/NotificationBell";
 import { useOptionalHub } from "@/components/hub/HubProvider";
 import { listThreads } from "@/lib/hub";
+import { ROLE_LOGIN } from "@/lib/roles";
+import { getSessionId, getSessionName, logout } from "@/lib/session";
 
 const navItems = [{ label: "Escalations", icon: "forum", path: "/siu/messages" }];
 
 export default function SiuLayout({ children }: { children: ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const id = localStorage.getItem("siuId") || "";
-  const name = localStorage.getItem("siuName") || "SIU investigator";
+  const id = getSessionId("siu") || "";
+  const name = getSessionName("siu") || "SIU investigator";
   const hub = useOptionalHub();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [unread, setUnread] = useState(0);
@@ -57,7 +59,7 @@ export default function SiuLayout({ children }: { children: ReactNode }) {
           </nav>
         </div>
         <div className="mt-auto p-6 pt-0">
-          <button onClick={() => { localStorage.removeItem("siuId"); localStorage.removeItem("siuName"); navigate("/"); }}
+          <button onClick={() => { logout().then(() => navigate(ROLE_LOGIN["siu"])); }}
             className="flex items-center gap-3 w-full px-3 py-2 text-muted-foreground hover:text-destructive transition-colors">
             <span className="material-symbols-outlined text-[20px]">logout</span><span className="text-sm font-medium">Logout</span>
           </button>

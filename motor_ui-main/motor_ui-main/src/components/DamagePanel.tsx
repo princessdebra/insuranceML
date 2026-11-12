@@ -1,7 +1,9 @@
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { DamageDetection, DamageZone, PhotoVehicle, saveDamageDecision, BASE_URL } from "@/lib/api";
+import { DamageDetection, DamageZone, PhotoVehicle, saveDamageDecision } from "@/lib/api";
+import { AuthImage } from "@/components/AuthMedia";
+import { photoFilePath } from "@/lib/api";
 
 /**
  * AI-powered vehicle damage detection: draws the trained CV model's
@@ -58,7 +60,7 @@ export default function DamagePanel({
   readOnly = false,
 }: {
   claimId: string;
-  photoId: number;
+  photoId: number | string; // the photo's public_id when the API supplies one
   filename: string;
   detections: DamageDetection[];
   damageZones?: DamageZone[];
@@ -196,9 +198,9 @@ export default function DamagePanel({
       )}
 
       <div className="relative inline-block max-w-full border rounded-xl overflow-hidden bg-black/5">
-        <img
+        <AuthImage
           ref={imgRef}
-          src={`${BASE_URL}/api/analysis/photos/${photoId}/file`}
+          path={photoFilePath(photoId)}
           alt={filename}
           className="max-w-full h-auto block"
           onLoad={(e) => {

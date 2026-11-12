@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import AnalystLayout from "@/layouts/AnalystLayout";
 import { getAdminClaims } from "@/lib/api";
+import { getSessionId } from "@/lib/session";
 
 type ClaimRow = {
   claim_id: string;
@@ -55,7 +56,7 @@ export default function AnalystAllClaims() {
   const [tab, setTab] = useState<"flagged" | "anomalies" | "normal">("flagged");
 
   useEffect(() => {
-    if (!localStorage.getItem("analystId")) {
+    if (!getSessionId("analyst")) {
       navigate("/analyst/login");
       return;
     }

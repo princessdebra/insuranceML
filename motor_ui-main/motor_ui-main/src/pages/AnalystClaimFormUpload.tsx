@@ -12,6 +12,7 @@ import {
   notifyMemberToAddPhotos,
   MEMBER_FIELD_LABELS,
 } from "@/lib/api";
+import { getSessionId } from "@/lib/session";
 
 /**
  * The real analyst workflow: a member fills in and hands over (or the
@@ -74,7 +75,7 @@ export default function AnalystClaimFormUpload() {
   const [photoRequestReason, setPhotoRequestReason] = useState("");
   const [missingFieldsSent, setMissingFieldsSent] = useState<string[]>([]);
 
-  const analystId = localStorage.getItem("analystId") || "";
+  const analystId = getSessionId("analyst") || "";
 
   const handleExtract = async () => {
     if (files.length === 0) return;

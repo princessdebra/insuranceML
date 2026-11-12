@@ -1,5 +1,6 @@
 import { PhysicsReconstruction, VehicleInfo } from "./types";
-import { BASE_URL } from "@/lib/api";
+import { openProtectedFile } from "@/lib/protectedFiles";
+import { simulationVideoPath } from "@/lib/api";
 
 export default function CollisionSummaryCard({
   physics, v1Info, v2Info, claimId, onReplay, onViewEvidence,
@@ -46,8 +47,8 @@ export default function CollisionSummaryCard({
           <span className="material-symbols-outlined text-[14px]">fact_check</span> View Evidence
         </button>
         <a
-          href={`${BASE_URL}/api/analysis/claims/${claimId}/simulation-video`}
-          download={`collision_simulation_${claimId}.mp4`}
+          href="#"
+          onClick={(e) => { e.preventDefault(); openProtectedFile(simulationVideoPath(claimId), { download: `collision_simulation_${claimId}.mp4` }); }}
           className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-bold border border-border hover:bg-muted transition-colors"
         >
           <span className="material-symbols-outlined text-[14px]">download</span> Export Video

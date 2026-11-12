@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { format } from "date-fns";
 import { useSpeechToText } from "@/hooks/useSpeechToText";
 import { findSimilarRoads } from "@/lib/kenyaRoads";
+import { getSessionId, getSessionName } from "@/lib/session";
 
 // --- DYNAMIC RESPONSE VARIATIONS ---
 const RESPONSES = {
@@ -152,8 +153,8 @@ export default function ClaimChatbot({ analystMode = false }: { analystMode?: bo
   const navigate = useNavigate();
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const selfMemberId = localStorage.getItem("memberId") || "";
-  const selfMemberName = localStorage.getItem("memberName") || "Member";
+  const selfMemberId = getSessionId("member") || "";
+  const selfMemberName = getSessionName("member") || "Member";
 
   // In analyst mode there's no logged-in member -- the caller's identity is
   // resolved via search partway through the conversation instead of coming
@@ -733,7 +734,7 @@ export default function ClaimChatbot({ analystMode = false }: { analystMode?: bo
         incident_location: current.incident_location,
         brief_description: current.brief_description,
         claim_type: current.claim_type,
-        filed_by_analyst_id: analystMode ? (localStorage.getItem("analystId") || undefined) : undefined,
+        filed_by_analyst_id: analystMode ? (getSessionId("analyst") || undefined) : undefined,
       };
 
       const result = await createClaim(claimPayload);

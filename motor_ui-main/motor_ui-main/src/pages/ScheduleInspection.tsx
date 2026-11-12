@@ -9,6 +9,7 @@ import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Calendar } from "@/components/ui/calendar";
 import { format } from "date-fns";
+import { getSessionId } from "@/lib/session";
 
 // --- DYNAMIC RESPONSE VARIATIONS ---
 const RESPONSES = {
@@ -63,7 +64,7 @@ export default function ScheduleInspectionChatbot() {
   // No fallback to a hardcoded assessor -- that silently let anyone with an
   // expired/missing session act as ASS001 instead of being sent back to log
   // in, the same class of bug as the hardcoded assignment_id above.
-  const assessorId = localStorage.getItem("assessorId");
+  const assessorId = getSessionId("assessor");
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [step, setStep] = useState("START");

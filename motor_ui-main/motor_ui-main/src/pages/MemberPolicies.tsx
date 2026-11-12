@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import MemberLayout from "@/layouts/MemberLayout";
 import { getMemberPolicies } from "@/lib/api";
+import { getSessionId } from "@/lib/session";
 
 export default function MemberPolicies() {
   const navigate = useNavigate();
@@ -9,7 +10,7 @@ export default function MemberPolicies() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const memberId = localStorage.getItem("memberId");
+    const memberId = getSessionId("member");
     if (!memberId) { navigate("/member/login"); return; }
     getMemberPolicies(memberId).then((d) => { if (d.success) setPolicies(d.data); setLoading(false); }).catch(() => setLoading(false));
   }, [navigate]);

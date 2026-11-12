@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { BASE_URL } from "@/lib/api";
 import { DamageZoneWithParty } from "./types";
+import { AuthImage } from "@/components/AuthMedia";
+import { photoFilePath } from "@/lib/api";
 
 export type OverlayPhoto = { id: number; filename: string; zones: DamageZoneWithParty[] };
 
@@ -32,7 +33,7 @@ export default function DamagePhotoOverlay({ photos }: { photos: OverlayPhoto[] 
         )}
       </div>
       <div className="relative bg-black/90">
-        <img src={`${BASE_URL}/api/analysis/photos/${photo.id}/file`} alt={photo.filename} className="w-full max-h-[420px] object-contain" />
+        <AuthImage path={photoFilePath(photo)} alt={photo.filename} className="w-full max-h-[420px] object-contain" />
         {photo.zones.map((z, i) => {
           if (!z.bbox_normalized || z.bbox_normalized.length !== 4) return null;
           const [x1, y1, x2, y2] = z.bbox_normalized;

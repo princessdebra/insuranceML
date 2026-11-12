@@ -12,6 +12,7 @@ import {
   extractClaimForm,
   notifyMemberToAddPhotos,
 } from "@/lib/api";
+import { getSessionId } from "@/lib/session";
 
 /**
  * Analyst intake for Marine Hull, Marine Cargo, and Goods in Transit claims
@@ -101,7 +102,7 @@ function documentTypesFor(claimType: MarineClaimType): { value: DocumentTypeValu
 type StagedDoc = { file: File; documentType: DocumentTypeValue };
 
 export default function AnalystMarineClaimForm() {
-  const analystId = localStorage.getItem("analystId") || "";
+  const analystId = getSessionId("analyst") || "";
 
   const [claimType, setClaimType] = useState<MarineClaimType>("marine_cargo");
 

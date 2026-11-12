@@ -2,11 +2,12 @@ import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import MemberLayout from "@/layouts/MemberLayout";
 import { checkCoverage } from "@/lib/api";
+import { getSessionId, getSessionName } from "@/lib/session";
 
 export default function CoverageCheck() {
   const navigate = useNavigate();
-  const memberId = localStorage.getItem("memberId") || "";
-  const memberName = localStorage.getItem("memberName") || "";
+  const memberId = getSessionId("member") || "";
+  const memberName = getSessionName("member") || "";
 
   // toISOString() converts to UTC before formatting -- can silently produce
   // yesterday's or tomorrow's date instead of today's, depending on

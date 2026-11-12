@@ -1,9 +1,11 @@
 import { useState } from "react";
-import { BASE_URL } from "@/lib/api";
 import { MarineCheck, MarineFigure, PhysicsReconstruction } from "./types";
 import MarineReconstructionViewer from "./MarineReconstructionViewer";
 import SpeedVerificationPanel from "./SpeedVerificationPanel";
 import CalculationModal, { CalculationDetail } from "./CalculationModal";
+import { AuthVideo } from "@/components/AuthMedia";
+import { openProtectedFile } from "@/lib/protectedFiles";
+import { simulationVideoPath } from "@/lib/api";
 
 // Marine Hull report: what happened (the reconstruction), the numbers that
 // matter, and every check the physics ran -- each figure labelled with how
@@ -93,18 +95,18 @@ export default function MarineReconstructionReport({ physics, claimId }: { physi
 
       {claimId && physics.simulation_video_path && (
         <div className="rounded-2xl overflow-hidden border border-slate-800 bg-slate-950 shadow-xl">
-          <video
+          <AuthVideo
             key={`${claimId}-marine-video`}
             controls
             preload="metadata"
             className="w-full aspect-video bg-black"
-            src={`${BASE_URL}/api/analysis/claims/${claimId}/simulation-video`}
+            path={simulationVideoPath(claimId)}
           />
           <div className="px-4 py-2.5 bg-slate-900 border-t border-slate-800 flex items-center justify-between gap-3">
             <p className="text-[11px] text-slate-300">Reconstruction video, built from the claimant's account, the uploaded photo and the physics model. Each caption is tagged with its source.</p>
             <a
-              href={`${BASE_URL}/api/analysis/claims/${claimId}/simulation-video`}
-              download={`marine_reconstruction_${claimId}.mp4`}
+              href="#"
+              onClick={(e) => { e.preventDefault(); openProtectedFile(simulationVideoPath(claimId), { download: `marine_reconstruction_${claimId}.mp4` }); }}
               className="shrink-0 text-[11px] font-bold text-sky-300 hover:text-sky-200 flex items-center gap-1"
             >
               <span className="material-symbols-outlined text-[16px]">download</span>Download

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import AssessorLayout from "@/layouts/AssessorLayout";
 import { getAssessorClaims, getAssessorDashboardOverview, AssessorDashboardOverview } from "@/lib/api";
+import { getSessionId } from "@/lib/session";
 
 export default function AssessorDashboard() {
   const navigate = useNavigate();
@@ -11,7 +12,7 @@ export default function AssessorDashboard() {
   const [overviewLoading, setOverviewLoading] = useState(true);
 
   useEffect(() => {
-    const assessorId = localStorage.getItem("assessorId");
+    const assessorId = getSessionId("assessor");
     if (!assessorId) { navigate("/assessor/login"); return; }
     getAssessorClaims(assessorId).then((d) => { setData(d); setLoading(false); }).catch(() => setLoading(false));
     getAssessorDashboardOverview(assessorId)
@@ -29,7 +30,7 @@ export default function AssessorDashboard() {
 
   useEffect(() => {
     if (!hasPendingClaims) return;
-    const assessorId = localStorage.getItem("assessorId");
+    const assessorId = getSessionId("assessor");
     if (!assessorId) return;
 
     const interval = setInterval(() => {

@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import AssignRepairShopModal from "./AssignRepairShopModal";
 import { useOptionalHub } from "./HubProvider";
 import { Appointment, formatSlot, listAppointments } from "@/lib/hub";
+import { getSessionId } from "@/lib/session";
 
 const STATUS: Record<string, { label: string; cls: string }> = {
   awaiting_shop: { label: "Waiting for the shop to reply", cls: "bg-amber-50 border-amber-200 text-amber-900" },
@@ -12,7 +13,7 @@ const STATUS: Record<string, { label: string; cls: string }> = {
 
 /** "Assign repair shops" button for the analyst's claim view, plus the current appointment (if any). */
 export default function RepairShopAssignment({ claimId }: { claimId: string }) {
-  const analystId = localStorage.getItem("analystId") || "";
+  const analystId = getSessionId("analyst") || "";
   const hub = useOptionalHub();
   const [open, setOpen] = useState(false);
   const [appt, setAppt] = useState<Appointment | null>(null);

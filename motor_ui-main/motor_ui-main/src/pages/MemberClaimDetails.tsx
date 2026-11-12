@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams, Link } from "react-router-dom";
 import MemberLayout from "@/layouts/MemberLayout";
@@ -9,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import DocumentsPanel from "@/components/DocumentsPanel";
 import PhotosPanel from "@/components/PhotosPanel";
+import { getSessionId } from "@/lib/session";
 
 // Same option vocabularies as AnalystMarineClaimForm.tsx / MarineClaimChatbot.tsx
 // -- marine_physics_engine.py / git_rollover_engine.py match against these
@@ -115,11 +117,10 @@ export default function MemberClaimDetails() {
   const [trackingMsg, setTrackingMsg] = useState("");
 
   const refetch = () => {
-    const memberId = localStorage.getItem("memberId");
+    const memberId = getSessionId("member");
     if (!memberId || !claimId) return;
     getMemberClaimDetails(claimId, memberId)
       .then((d) => {
-        if (d?.member_info?.name) localStorage.setItem("memberName", d.member_info.name);
         setData(d);
         setIncidentValues(d?.incident_details || {});
         setLoading(false);
@@ -128,21 +129,15 @@ export default function MemberClaimDetails() {
   };
 
   useEffect(() => {
-    // A notification email links here with ?member_id=... so the member
-    // doesn't need to already be logged in on this device -- same trust
-    // level as the login screen itself (member-ID lookup, no password),
-    // not a downgrade from it.
-    // The link is addressed to a specific member, so it wins over whoever
-    // else is signed in on this browser -- otherwise the claim is requested
-    // as the wrong member and refused, which read as a generic failure.
+    // Notification emails still link here with ?member_id=... but that parameter is NOT an identity any more:
+    // the route guard has already required a real sign-in (and brought the member back to this page afterwards).
+    // If the signed-in member isn't the one the link was addressed to, say so instead of a generic failure.
     const linkedMemberId = searchParams.get("member_id");
-    if (linkedMemberId && linkedMemberId !== localStorage.getItem("memberId")) {
-      localStorage.setItem("memberId", linkedMemberId);
-      localStorage.removeItem("memberName");
-      localStorage.removeItem("memberData");
+    if (linkedMemberId && linkedMemberId.toUpperCase() !== (getSessionId("member") || "").toUpperCase()) {
+      toast.error("This claim belongs to a different member account. Sign in with the member ID the link was sent to.", { id: "link-member-mismatch" });
     }
 
-    const memberId = localStorage.getItem("memberId");
+    const memberId = getSessionId("member");
     if (!memberId || !claimId) {
       navigate("/member/login");
       return;
@@ -202,7 +197,7 @@ export default function MemberClaimDetails() {
   }
 
   const saveIncidentDetails = async () => {
-    const memberId = localStorage.getItem("memberId") || "";
+    const memberId = getSessionId("member") || "";
     const toSend: Record<string, string> = {};
     for (const spec of incidentFieldSpecs) {
       const v = incidentValues[spec.key];
@@ -235,7 +230,7 @@ export default function MemberClaimDetails() {
       setDocUploadMsg("Choose a document type first.");
       return;
     }
-    const memberId = localStorage.getItem("memberId") || "";
+    const memberId = getSessionId("member") || "";
     setUploadingDoc(true);
     setDocUploadMsg("");
     try {
@@ -255,7 +250,7 @@ export default function MemberClaimDetails() {
   const handleUploadTracking = async () => {
     const dataType = TRACKING_TYPE_BY_CATEGORY[claimCategory];
     if (!trackingFile || !dataType) return;
-    const memberId = localStorage.getItem("memberId") || "";
+    const memberId = getSessionId("member") || "";
     setUploadingTracking(true);
     setTrackingMsg("");
     try {
@@ -272,7 +267,7 @@ export default function MemberClaimDetails() {
   };
 
   const submitPendingAnswers = async () => {
-    const memberId = localStorage.getItem("memberId") || "";
+    const memberId = getSessionId("member") || "";
     const toSend: Record<string, string> = {};
     for (const key of pendingFields) {
       if (pendingAnswers[key]?.trim()) toSend[key] = pendingAnswers[key].trim();
@@ -447,7 +442,7 @@ export default function MemberClaimDetails() {
             <PhotosPanel
               claimId={claimId || ""}
               uploaderType="member"
-              uploaderId={localStorage.getItem("memberId") || ""}
+              uploaderId={getSessionId("member") || ""}
               initialPhotos={data.photos || []}
               partyFilter="member"
             />
@@ -469,7 +464,7 @@ export default function MemberClaimDetails() {
             <DocumentsPanel
               documents={data.documents || []}
               viewerParty="member"
-              correctorId={localStorage.getItem("memberId") || ""}
+              correctorId={getSessionId("member") || ""}
               onCorrected={refetch}
               // Suppressed for marine claims -- its built-in uploader only
               // offers Motor's document types (Police Abstract/ID/Garage

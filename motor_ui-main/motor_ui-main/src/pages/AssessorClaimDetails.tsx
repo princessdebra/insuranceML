@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import AssessorLayout from "@/layouts/AssessorLayout";
-import { getClaimDetails, getSimulationStatus, getDamageDecisions, BASE_URL } from "@/lib/api";
+import { getClaimDetails, getSimulationStatus, getDamageDecisions } from "@/lib/api";
 import DocumentsPanel from "@/components/DocumentsPanel";
 import DamagePanel from "@/components/DamagePanel";
 import { Badge } from "@/components/ui/badge";
@@ -10,6 +10,10 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Separator } from "@/components/ui/separator";
 import { Button } from "@/components/ui/button";
 import PhysicsReconstructionViewer from "@/components/reconstruction/PhysicsReconstructionViewer";
+import { getSessionId } from "@/lib/session";
+import { AuthImage } from "@/components/AuthMedia";
+import { openProtectedFile } from "@/lib/protectedFiles";
+import { photoFilePath } from "@/lib/api";
 
 export default function AssessorClaimDetails() {
   const { claimId } = useParams();
@@ -33,7 +37,7 @@ export default function AssessorClaimDetails() {
   };
 
   const refetchClaimDetails = () => {
-    const assessorId = localStorage.getItem("assessorId");
+    const assessorId = getSessionId("assessor");
     if (!assessorId || !claimId) return;
     getClaimDetails(claimId, assessorId)
       .then((d) => {
@@ -55,7 +59,7 @@ export default function AssessorClaimDetails() {
   };
 
   useEffect(() => {
-    const assessorId = localStorage.getItem("assessorId");
+    const assessorId = getSessionId("assessor");
     if (!assessorId || !claimId) {
       navigate("/assessor/login");
       return;
@@ -425,9 +429,10 @@ export default function AssessorClaimDetails() {
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-border">
                             <div className="flex items-center gap-3">
                               {photo.id ? (
-                                <a href={`${BASE_URL}/api/analysis/photos/${photo.id}/file`} target="_blank" rel="noopener noreferrer">
-                                  <img
-                                    src={`${BASE_URL}/api/analysis/photos/${photo.id}/file`}
+                                <a href="#"
+ onClick={(e) => { e.preventDefault(); openProtectedFile(photoFilePath(photo)); }}>
+                                  <AuthImage
+                                    path={photoFilePath(photo)}
                                     alt={photo.filename}
                                     className="size-14 rounded-lg object-cover border border-border hover:opacity-80 transition-opacity"
                                   />
@@ -446,9 +451,8 @@ export default function AssessorClaimDetails() {
                               </Badge>
                               {photo.id && (
                                 <a
-                                  href={`${BASE_URL}/api/analysis/photos/${photo.id}/file`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
+                                  href="#"
+                                  onClick={(e) => { e.preventDefault(); openProtectedFile(photoFilePath(photo)); }}
                                   title="View full photo"
                                   className="text-muted-foreground hover:text-primary transition-colors"
                                 >
@@ -477,14 +481,14 @@ export default function AssessorClaimDetails() {
                               </p>
                               <DamagePanel
                                 claimId={claimId || ""}
-                                photoId={photo.id}
+                                photoId={photo.public_id ?? photo.id}
                                 filename={photo.filename}
                                 detections={result.detections || []}
                                 damageZones={result.damage_zones || []}
                                 unverifiedZones={result.unverified_damage_zones || []}
                                 vehicles={result.vehicles || []}
                                 collisionSummary={result.collision_summary}
-                                assessorId={localStorage.getItem("assessorId") || ""}
+                                assessorId={getSessionId("assessor") || ""}
                                 existingDecisions={Object.fromEntries(
                                   damageDecisions
                                     .filter((d: any) => d.filename === photo.filename)
@@ -535,7 +539,7 @@ export default function AssessorClaimDetails() {
                   <DocumentsPanel
                     documents={data?.documents || []}
                     viewerParty="assessor"
-                    correctorId={localStorage.getItem("assessorId") || ""}
+                    correctorId={getSessionId("assessor") || ""}
                     onCorrected={refetchClaimDetails}
                   />
                 </CardContent>

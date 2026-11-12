@@ -6,6 +6,7 @@ import {
   ClaimReserveSummary, confirmInitial, claimSummary, closeClaimReserves, Coverage, COVERAGE_ICON, COVERAGE_LABEL, COVERAGES, kes, reasonCodes,
   recordPayment, setReserve,
 } from "@/lib/reserving";
+import { getSessionId } from "@/lib/session";
 
 // Reserves tab on a motor claim: where the claim stands (reserve, paid, outstanding, incurred) per coverage, every
 // revision with its reason, payments, the repair estimate and the bodily-injury journey.
@@ -15,7 +16,7 @@ const REASON_OPTIONS_HIDDEN = new Set(["INITIAL_SUGGESTED", "INITIAL_ADJUSTER", 
 const fmtWhen = (s: string) => new Date(s.replace(" ", "T") + "Z").toLocaleString("en-KE", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
 
 export default function ClaimReservePanel({ claimId }: { claimId: string }) {
-  const userId = localStorage.getItem("actuaryId") || localStorage.getItem("analystId") || "";
+  const userId = getSessionId("actuary") || getSessionId("analyst") || "";
   const [data, setData] = useState<ClaimReserveSummary | null>(null);
   const [reasons, setReasons] = useState<{ code: string; label: string }[]>([]);
   const [error, setError] = useState<string | null>(null);

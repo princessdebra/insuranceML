@@ -5,6 +5,7 @@ import { getClaimPhotos, notifyMemberToAddPhotos, ClaimPhoto } from "@/lib/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import PhotosPanel from "@/components/PhotosPanel";
+import { getSessionId } from "@/lib/session";
 
 export default function AnalystClaimPhotos() {
   const { claimId } = useParams();
@@ -18,7 +19,7 @@ export default function AnalystClaimPhotos() {
     if (!claimId) return;
     setNotifyState("sending");
     try {
-      const analystId = localStorage.getItem("analystId") || "";
+      const analystId = getSessionId("analyst") || "";
       const res = await notifyMemberToAddPhotos(claimId, analystId);
       if (res.success) {
         setNotifyState("sent");
@@ -34,7 +35,7 @@ export default function AnalystClaimPhotos() {
   };
 
   useEffect(() => {
-    const analystId = localStorage.getItem("analystId");
+    const analystId = getSessionId("analyst");
     if (!analystId || !claimId) {
       navigate("/analyst/login");
       return;
@@ -103,7 +104,7 @@ export default function AnalystClaimPhotos() {
             <PhotosPanel
               claimId={claimId || ""}
               uploaderType="analyst"
-              uploaderId={localStorage.getItem("analystId") || ""}
+              uploaderId={getSessionId("analyst") || ""}
               initialPhotos={photos}
             />
           </CardContent>

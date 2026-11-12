@@ -1,5 +1,7 @@
 import { ReactNode, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
+import { ROLE_LOGIN } from "@/lib/roles";
+import { getSessionId, getSessionName, logout } from "@/lib/session";
 
 interface MemberLayoutProps {
   children: ReactNode;
@@ -16,8 +18,8 @@ const navItems = [
 export default function MemberLayout({ children, memberName, memberId }: MemberLayoutProps) {
   const location = useLocation();
   const navigate = useNavigate();
-  const name = memberName || localStorage.getItem("memberName") || "Member";
-  const id = memberId || localStorage.getItem("memberId") || "";
+  const name = memberName || getSessionName("member") || "Member";
+  const id = memberId || getSessionId("member") || "";
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   return (
@@ -80,9 +82,7 @@ export default function MemberLayout({ children, memberName, memberId }: MemberL
         <div className="px-2 pb-4">
           <button
             onClick={() => {
-              localStorage.removeItem("memberId");
-              localStorage.removeItem("memberName");
-              navigate("/");
+              logout().then(() => navigate(ROLE_LOGIN["member"]));
             }}
             className="flex items-center gap-3 w-full px-3 py-2 text-muted-foreground hover:text-destructive transition-colors"
           >

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import AdminLayout from "@/layouts/AdminLayout";
 import { getBusinessRulesConfig, updateBusinessRulesConfig, BusinessRuleConfigField } from "@/lib/api";
+import { getSessionId } from "@/lib/session";
 
 export default function AdminSettings() {
   const navigate = useNavigate();
@@ -13,7 +14,7 @@ export default function AdminSettings() {
   const [savedKey, setSavedKey] = useState<string | null>(null);
 
   useEffect(() => {
-    const adminId = localStorage.getItem("adminId");
+    const adminId = getSessionId("admin");
     if (!adminId) {
       navigate("/admin/login");
       return;
@@ -43,7 +44,7 @@ export default function AdminSettings() {
   const groups = Array.from(new Set(fields.map((f) => f.group)));
 
   const saveField = async (field: BusinessRuleConfigField) => {
-    const adminId = localStorage.getItem("adminId") || "ADMIN";
+    const adminId = getSessionId("admin") || "";
     const raw = draft[field.key];
     const num = Number(raw);
     if (raw === "" || Number.isNaN(num)) {
@@ -69,7 +70,7 @@ export default function AdminSettings() {
   };
 
   const resetField = async (field: BusinessRuleConfigField) => {
-    const adminId = localStorage.getItem("adminId") || "ADMIN";
+    const adminId = getSessionId("admin") || "";
     setSaving(field.key);
     try {
       const res = await updateBusinessRulesConfig({ [field.key]: null }, adminId);

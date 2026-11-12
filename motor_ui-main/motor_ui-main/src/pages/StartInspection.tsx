@@ -9,6 +9,7 @@ import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Calendar } from "@/components/ui/calendar";
 import { format } from "date-fns";
+import { getSessionId } from "@/lib/session";
 
 // --- DYNAMIC RESPONSE VARIATIONS ---
 const RESPONSES = {
@@ -75,7 +76,7 @@ export default function StartInspectionChatbot() {
   const { claimId } = useParams();
   const navigate = useNavigate();
   const scrollRef = useRef<HTMLDivElement>(null);
-  const assessorId = localStorage.getItem("assessorId") || "";
+  const assessorId = getSessionId("assessor") || "";
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [step, setStep] = useState("START");
