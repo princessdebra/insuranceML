@@ -21,9 +21,11 @@ GOOD_ORIGIN = "https://motorinsurance.xeai.uk"
 def make_client(tmp_path, monkeypatch):
     clients = []
 
-    def _make(**env):
+    def _make(anon=False, role="admin", ref="ADMIN001", **env):
         mod = api_harness.load_app(tmp_path, monkeypatch, **env)
         c = TestClient(mod.app, raise_server_exceptions=False)
+        if not anon:  # Phase 2 made every route authenticated; these tests are about other behaviour
+            c.headers.update(api_harness.login_headers(role, ref))
         clients.append(c)
         return mod, c
 
@@ -111,6 +113,12 @@ def test_api_docs_disabled_by_default_and_enabled_by_flag(make_client):
     assert c2.get("/docs").status_code == 200
 
 
+def _allow(path, method="GET"):
+    """Test-only routes need an access policy too (default deny)."""
+    import access_control as ac
+    ac.POLICY[(method, path)] = ac.rule(ac.ANY_ROLE)
+
+
 # ── 3. error leakage ──────────────────────────────────────────────────────
 SECRET_TEXT = "no such table: SECRET_TABLE at /srv/app/db.py"
 
@@ -119,6 +127,7 @@ def test_http_500_detail_is_replaced_and_request_id_returned(make_client):
     mod, c = make_client()
     from fastapi import HTTPException
 
+    _allow("/__t_http500")
     @mod.app.get("/__t_http500")
     async def _boom():
         raise HTTPException(status_code=500, detail=SECRET_TEXT)
@@ -134,6 +143,7 @@ def test_http_4xx_detail_still_reaches_the_client(make_client):
     mod, c = make_client()
     from fastapi import HTTPException
 
+    _allow("/__t_404")
     @mod.app.get("/__t_404")
     async def _nf():
         raise HTTPException(status_code=404, detail="Claim not found")
@@ -145,6 +155,7 @@ def test_http_4xx_detail_still_reaches_the_client(make_client):
 def test_unhandled_exception_is_generic(make_client):
     mod, c = make_client()
 
+    _allow("/__t_crash")
     @mod.app.get("/__t_crash")
     async def _crash():
         raise RuntimeError(SECRET_TEXT)
@@ -154,7 +165,7 @@ def test_unhandled_exception_is_generic(make_client):
 
 
 def test_legacy_success_false_endpoints_now_return_500_without_leaking(make_client, monkeypatch):
-    mod, c = make_client()
+    mod, c = make_client(anon=True, AUTH_ENFORCEMENT="report")  # report-only: no token lookup, so the DB failure hits the handler
 
     def broken(*a, **k):
         raise RuntimeError(SECRET_TEXT)
@@ -297,7 +308,7 @@ def test_injury_update_ignores_unknown_fields(rdb_conn):
 
 
 def test_notification_read_caps_id_list(make_client):
-    _, c = make_client()
+    _, c = make_client(role="analyst", ref="A1")
     r = c.post("/api/hub/notifications/read", json={"role": "analyst", "user_id": "A1", "notif_ids": list(range(501))})
     assert r.status_code == 400
 
