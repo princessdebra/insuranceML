@@ -1,0 +1,28 @@
+# systemd unit for the claims API (documentation / template). Install by hand, e.g.:
+#   sudo cp deploy/oldmutual-api.service /etc/systemd/system/ && sudo systemctl daemon-reload
+# Edit User, paths and the EnvironmentFile first. Nothing in this repo installs or starts it.
+[Unit]
+Description=Old Mutual claims API (FastAPI via gunicorn)
+After=network.target
+
+[Service]
+Type=simple
+User=CHANGE_ME_service_user
+WorkingDirectory=/CHANGE_ME/path/to/motor_insurance-master
+# Real values live here, NOT in git. chmod 600, owned by root or the service user. See .env.example.
+EnvironmentFile=/etc/oldmutual/api.env
+ExecStart=/CHANGE_ME/path/to/venv/bin/gunicorn -c deploy/gunicorn.conf.py main:app
+Restart=on-failure
+RestartSec=5
+# Matches gunicorn graceful_timeout (30 s) plus headroom, so deploys/restarts don't cut requests off.
+TimeoutStopSec=40
+KillMode=mixed
+
+# Basic sandboxing (relax ReadWritePaths if the app writes elsewhere, e.g. claim_videos/ or the DB directory)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/CHANGE_ME/path/to/motor_insurance-master
+
+[Install]
+WantedBy=multi-user.target
