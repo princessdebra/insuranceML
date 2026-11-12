@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest==9.2.0
+httpx==0.28.1        # Starlette TestClient
+pip-audit==2.10.1    # run: pip-audit -r requirements.txt

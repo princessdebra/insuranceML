@@ -10,4 +10,5 @@ cv/data/*/
 !cv/data/.gitkeep
 cv/models/*.onnx
 cv/models/*.pt
+cv/models/**/*.pt
 runs/

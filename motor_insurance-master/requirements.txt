@@ -1,43 +1,73 @@
-alembic==1.13.1
-certifi==2023.11.17
-chardet==5.2.0
-click==8.4.2
-colorama==0.4.6
-cryptography==41.0.7
-faster-whisper==1.2.1
-greenlet==3.0.3
-gunicorn==20.1.0
+# Runtime requirements for the claims API.
+#
+# HOW THIS FILE WAS BUILT (Phase 1 / Q4) -- read before trusting it blindly:
+#  * Section A pins were installed in a clean throwaway venv (Python 3.12, Windows) and the whole
+#    pytest suite (108 tests, importing the real FastAPI app) passed against them. pip-audit reported
+#    no known vulnerabilities for them at the time of writing.
+#  * Section B packages are heavy ML / server-only and could NOT be exercised in that venv (no GPU,
+#    stubbed in tests). Their pins are carried over from the previous file unless marked "UNPINNED".
+#    Verify them against `pip freeze` on the server before deploying, and pin the UNPINNED ones.
+#  * Removed as unused or build-only: pyOpenSSL (unused, has advisories), colorama, wheel, setuptools.
+#  * Dev/test tools live in requirements-dev.txt.
+
+# ── A. Web layer and runtime (tested) ───────────────────────────────────────────────────────
+fastapi==0.162.5
+starlette==1.10.0
+uvicorn==0.54.0
+gunicorn==27.0.0
+pydantic==2.14.3
+pydantic_core==2.50.4
+annotated-types==0.8.0
+annotated-doc==0.0.6
+typing_extensions==4.16.0
+typing-inspection==0.4.5
+anyio==4.16.0
 h11==0.16.0
-idna==3.6
-Jinja2==3.1.2
-Mako==1.3.2
-fastapi==0.109.0
-pydantic==2.5.3
-pydantic_core==2.14.6
-starlette==0.35.1
-anyio==4.2.0
-markdown-it-py==3.0.0
-MarkupSafe==2.1.5
-mdurl==0.1.2
-numpy==1.26.4
-openai==3.19.0
-packaging==24.0
-Pygments==2.17.2
-PyJWT==2.7.0
-pyOpenSSL==23.2.0
-pyparsing==3.1.1
+click==8.5.1
+python-multipart==0.0.33
+requests==2.34.2
+urllib3==2.8.0
+certifi==2026.10.23
+idna==3.20
+charset-normalizer==3.5.2
+cryptography==50.0.2
+paramiko==5.1.0
+bcrypt==5.0.0
+PyNaCl==1.6.2
+PyJWT==2.15.1
+psutil==7.2.2
 python-dateutil==2.8.2
 pytz==2024.1
 PyYAML==6.0.1
-pymupdf==1.28.2
-requests==2.31.0
-rich==13.7.1
-setuptools==68.1.2
-six==1.16.0
+Jinja2==3.1.6
+MarkupSafe==2.1.5
 SQLAlchemy==1.4.50
-supervisor==4.2.5
-typing_extensions==4.10.0
-urllib3==2.0.7
-uvicorn==0.27.1
-wheel==0.42.0
+alembic==1.13.1
+greenlet==3.0.3
+Mako==1.3.12
+rich==13.7.1
+markdown-it-py==3.0.0
+mdurl==0.1.2
+Pygments==2.21.0
+chardet==5.2.0
+packaging==24.0
+pyparsing==3.1.1
+six==1.16.0
 wsproto==1.2.0
+supervisor==4.2.5
+
+# Imaging / numerics (imported by the code but previously MISSING from this file)
+pillow==13.0.0
+numpy==1.26.4
+ImageHash==4.3.2
+opencv-python-headless==4.10.0.84
+matplotlib==3.11.0
+# scipy and PyWavelets are ImageHash dependencies: left to pip's resolver so they match numpy==1.26.4.
+
+# ── B. ML / server-only (NOT exercised by the tests) ───────────────────────────────────────
+openai==3.19.0                 # real release (an earlier review note calling it bogus was wrong); used by xeai_gateway_client.py
+faster-whisper==1.2.1          # speech_to_text.py
+pymupdf==1.28.2                # `import fitz` in routes.py (PDF claim forms)
+google-generativeai==0.8.6     # pixel_to_3d_transformer.py
+ultralytics                    # UNPINNED: damage_detector / parts_segmenter / vehicle_detector. Pin from the server's pip freeze.
+pybullet                       # UNPINNED: physics_engine.py (optional multibody simulation). Pin from the server's pip freeze.
