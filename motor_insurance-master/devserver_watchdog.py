@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 DEVSERVER_HOST = "41.90.122.129"
 DEVSERVER_PORT = 2222
 DEVSERVER_USER = "xeai"
-DEVSERVER_PASSWORD = "Xe.Devserver.24"
+DEVSERVER_PASSWORD = os.environ.get("DEVSERVER_PASSWORD", "")  # never hardcode; see .env.example
 
 OLLAMA_LOCAL_PORT = int(os.environ.get("OLLAMA_LOCAL_PORT", "11436"))
 OLLAMA_CONTAINER_NAME = "xeai_local_ollama"
@@ -68,6 +68,11 @@ def _ensure_ollama_container_running() -> str:
     `docker start` on an already-running container is a harmless no-op, so
     we don't need to check status first.
     """
+    if not DEVSERVER_PASSWORD:
+        raise RuntimeError(
+            "DEVSERVER_PASSWORD is not set -- the Ollama watchdog needs it to SSH to the "
+            "devserver. Set it in the environment (see .env.example)."
+        )
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     try:

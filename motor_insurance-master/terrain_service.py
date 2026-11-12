@@ -1,5 +1,6 @@
 import math
 import logging
+import os
 import time
 from typing import Optional, Tuple
 from dataclasses import dataclass
@@ -7,7 +8,7 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-OPENTOPO_API_KEY = "39d3304c16d17adeabf622e2747225e7"
+OPENTOPO_API_KEY = os.environ.get("OPENTOPO_API_KEY", "")  # never hardcode; see .env.example
 OPENTOPO_BASE_URL = "https://portal.opentopography.org/API/globaldem"
 OPENTOPO_TIMEOUT = 8
 
@@ -157,6 +158,11 @@ def _fallback_from_text(location_text: str) -> TerrainResult:
 
 
 def _fetch_elevation_grid(lat: float, lng: float, radius_deg: float = 0.002) -> Optional[list]:
+    if not OPENTOPO_API_KEY:
+        # Not fatal: callers already fall back to the hardcoded terrain profile when this returns None.
+        logger.warning("OPENTOPO_API_KEY is not set -- skipping elevation lookup and using the "
+                       "hardcoded terrain profile (see .env.example)")
+        return None
     params = {
         "demtype": "SRTMGL3",
         "south": lat - radius_deg, "north": lat + radius_deg,
