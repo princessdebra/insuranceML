@@ -147,6 +147,17 @@ describe("apiFetch", () => {
       expect(redirect).toHaveBeenCalledWith("/analyst/login", { reason: "expired" });
     });
 
+    it("a 401 that is a failed credential check (wrong current password) is NOT treated as a dead session", async () => {
+      const f = mockFetch().on("POST /auth/change-password", () => json({ detail: "Invalid credentials" }, { status: 401 }));
+      await signedIn(f);
+      const res = await apiFetch(url("/auth/change-password"), { method: "POST" });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ detail: "Invalid credentials" });   // caller can still read it
+      expect(f.count("POST /auth/refresh")).toBe(0);
+      expect(redirect).not.toHaveBeenCalled();
+      expect(getSnapshot().status).toBe("authenticated");
+    });
+
     it("several requests discovering the dead session at once redirect only once", async () => {
       const f = mockFetch()
         .on("GET /api/a", () => json({}, { status: 401 }))

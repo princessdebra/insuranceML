@@ -12,3 +12,5 @@ cv/models/*.onnx
 cv/models/*.pt
 cv/models/**/*.pt
 runs/
+# QA launcher output (ids for the live/browser tests)
+deploy/qa_state.json

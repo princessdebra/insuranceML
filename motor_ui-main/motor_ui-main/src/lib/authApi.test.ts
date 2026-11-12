@@ -30,8 +30,9 @@ describe("authApi", () => {
   it("a wrong current password reads as one", async () => {
     const f = mockFetch().on("POST /auth/change-password", () => json({ detail: "Invalid credentials" }, { status: 401 }));
     await signedIn(f);
-    f.on("POST /auth/refresh", () => json(sessionBody({ access: "NEW2", refresh: "R3" })));   // the 401 first triggers one refresh attempt
     await expect(changePassword("nope", "a-much-better-pass")).rejects.toThrow("Your current password is incorrect.");
+    expect(f.count("POST /auth/refresh")).toBe(0);                    // not mistaken for an expired session
+    expect(getSnapshot().status).toBe("authenticated");
   });
 
   it("a weak new password shows the backend reason (400)", async () => {

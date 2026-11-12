@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Phase 2b QA outputs
+qa/browser_qa_result.json

@@ -1,3 +1,5 @@
+> Implemented on branch `hardening/phase-2b` (frontend). Manual QA steps: `motor_ui-main/qa/README.md`.
+
 # Frontend changes required by Phase 2 (authentication)
 
 The backend now rejects every request that has no valid token (HTTP 401) and enforces roles and ownership

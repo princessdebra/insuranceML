@@ -94,6 +94,11 @@ function withAuth(headers: HeadersInit | undefined, token: string | null): Heade
   return h;
 }
 
+/** The backend answers a failed credential check with 401 "Invalid credentials"; token problems use other wording. */
+async function isCredentialCheckFailure(res: Response): Promise<boolean> {
+  try { return (await res.clone().json())?.detail === "Invalid credentials"; } catch { return false; }
+}
+
 let sessionLostAt = 0;
 function sessionLost(role: Role | null) {
   // Several in-flight requests can all discover the dead session at once: react once.
@@ -115,6 +120,11 @@ export async function apiFetch(input: string, init: ApiInit = {}): Promise<Respo
   const send = (token: string | null) => fetch(input, { ...rest, headers: withAuth(rest.headers, token) });
   let res = await send(await getValidAccessToken());
 
+  if (res.status === 401 && (await isCredentialCheckFailure(res))) {
+    // e.g. change-password with a wrong current password: the user IS signed in, the credential they typed was wrong.
+    // Not a dead session: don't refresh, don't redirect.
+    return res;
+  }
   if (res.status === 401) {
     const role = getLastRole();
     const outcome = await refreshSession(); // single flight: N parallel 401s trigger ONE refresh call
