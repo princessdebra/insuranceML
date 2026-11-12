@@ -1,4 +1,5 @@
 import { BASE_URL } from "@/lib/api";
+import { apiFetch } from "@/lib/apiClient";
 
 // Claims reserving API. Money is integer minor units (cents) everywhere on the wire; kes() formats it for people.
 
@@ -41,9 +42,9 @@ async function j(res: Response) {
   if (!res.ok) throw new Error(typeof data?.detail === "string" ? data.detail : `Request failed (${res.status})`);
   return data;
 }
-const get = (path: string) => fetch(`${BASE_URL}/api/reserving${path}`).then(j);
+const get = (path: string) => apiFetch(`${BASE_URL}/api/reserving${path}`).then(j);
 const send = (method: string, path: string, body: unknown) =>
-  fetch(`${BASE_URL}/api/reserving${path}`, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(j);
+  apiFetch(`${BASE_URL}/api/reserving${path}`, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(j);
 
 export const whoami = (userId: string): Promise<{ role: "actuary" | "adjuster" | null }> => get(`/whoami?user_id=${encodeURIComponent(userId)}`);
 export const reasonCodes = (): Promise<{ reason_codes: { code: string; label: string }[]; enabled_lines: string[] }> => get("/reason-codes");

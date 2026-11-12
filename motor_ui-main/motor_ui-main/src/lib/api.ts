@@ -1,9 +1,17 @@
-// Overridable via VITE_API_BASE_URL in a .env.local file so the devserver
-// deployment doesn't need this source-level value hand-patched (and
-// silently reverted) every time this file gets synced from a local dev
-// checkout. .env.local is gitignored/never synced -- set it once on the
-// devserver and it survives every future api.ts upload.
-export const BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8010";
+import { apiFetch } from "./apiClient";
+import { BASE_URL } from "./config";
+
+export { BASE_URL };
+
+// Evidence files are protected: show them with <AuthImage>/<AuthVideo>/openProtectedFile (components/AuthMedia),
+// never as a bare <img src>. They are addressed by the opaque `public_id` when the API supplies one (the integer id
+// still works until the backend's ALLOW_LEGACY_EVIDENCE_IDS switch is turned off).
+export type EvidenceRef = string | number | { public_id?: string | null; id?: number | string | null };
+const evidenceKey = (r: EvidenceRef) => (typeof r === "object" && r !== null ? r.public_id || r.id : r);
+export const photoFilePath = (r: EvidenceRef) => `${BASE_URL}/api/analysis/photos/${evidenceKey(r)}/file`;
+export const documentFilePath = (r: EvidenceRef) => `${BASE_URL}/api/analysis/documents/${evidenceKey(r)}/file`;
+export const trackingFilePath = (r: EvidenceRef) => `${BASE_URL}/api/analysis/tracking-data/${evidenceKey(r)}/file`;
+export const simulationVideoPath = (claimId: string) => `${BASE_URL}/api/analysis/claims/${encodeURIComponent(claimId)}/simulation-video`;
 
 export async function transcribeAudio(audioBlob: Blob, filename: string, language: "en" | "sw" = "en"): Promise<{
   success: boolean;
@@ -13,7 +21,7 @@ export async function transcribeAudio(audioBlob: Blob, filename: string, languag
   const formData = new FormData();
   formData.append("audio", audioBlob, filename);
   formData.append("language", language);
-  const res = await fetch(`${BASE_URL}/api/analysis/speech-to-text`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/speech-to-text`, {
     method: "POST",
     headers: { accept: "application/json" },
     body: formData,
@@ -22,19 +30,19 @@ export async function transcribeAudio(audioBlob: Blob, filename: string, languag
 }
 
 export async function getMemberDetails(memberId: string) {
-  const res = await fetch(`${BASE_URL}/api/member/${memberId}`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/member/${memberId}`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
 export async function getMemberPolicies(memberId: string) {
-  const res = await fetch(`${BASE_URL}/api/member/${memberId}/policies`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/member/${memberId}/policies`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
 export type MemberSearchResult = { member_id: string; name: string; email: string; phone: string };
 
 export async function searchMembers(query: string): Promise<{ success: boolean; results: MemberSearchResult[] }> {
-  const res = await fetch(`${BASE_URL}/api/members/search?q=${encodeURIComponent(query)}`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/members/search?q=${encodeURIComponent(query)}`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -43,7 +51,7 @@ export async function createMember(data: { name: string; email?: string; phone?:
   body.append("name", data.name);
   if (data.email) body.append("email", data.email);
   if (data.phone) body.append("phone", data.phone);
-  const res = await fetch(`${BASE_URL}/api/members/create`, {
+  const res = await apiFetch(`${BASE_URL}/api/members/create`, {
     method: "POST", headers: { accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" }, body,
   });
   return res.json();
@@ -56,14 +64,14 @@ export async function createPolicy(data: {
 }): Promise<{ success: boolean; policy_id?: string; detail?: string }> {
   const body = new URLSearchParams();
   Object.entries(data).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== "") body.append(k, String(v)); });
-  const res = await fetch(`${BASE_URL}/api/policies/create`, {
+  const res = await apiFetch(`${BASE_URL}/api/policies/create`, {
     method: "POST", headers: { accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" }, body,
   });
   return res.json();
 }
 
 export async function getAnalystClaims(analystId: string) {
-  const res = await fetch(`${BASE_URL}/analyst-claims?analyst_id=${encodeURIComponent(analystId)}`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/analyst-claims?analyst_id=${encodeURIComponent(analystId)}`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -77,7 +85,7 @@ export async function lookupClaim(claimId: string): Promise<{
   created_at?: string;
   detail?: string;
 }> {
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${encodeURIComponent(claimId)}/lookup`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${encodeURIComponent(claimId)}/lookup`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -90,7 +98,7 @@ export type ClaimListEntry = {
 };
 
 export async function listAllClaims(): Promise<{ success: boolean; claims: ClaimListEntry[]; total: number }> {
-  const res = await fetch(`${BASE_URL}/api/analysis/claims/list`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claims/list`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -104,7 +112,7 @@ export async function checkCoverage(data: {
 }) {
   const body = new URLSearchParams();
   Object.entries(data).forEach(([k, v]) => { if (v) body.append(k, v); });
-  const res = await fetch(`${BASE_URL}/check-coverage`, {
+  const res = await apiFetch(`${BASE_URL}/check-coverage`, {
     method: "POST",
     headers: { accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body,
@@ -146,7 +154,7 @@ export async function createClaim(data: {
     }
   });
 
-  const res = await fetch(`${BASE_URL}/create-claim`, {
+  const res = await apiFetch(`${BASE_URL}/create-claim`, {
     method: "POST",
     headers: { 
       accept: "application/json", 
@@ -158,7 +166,7 @@ export async function createClaim(data: {
 }
 
 export async function ensureOllamaReady(): Promise<{ success: boolean; status: string; actions_taken?: string[] }> {
-  const res = await fetch(`${BASE_URL}/api/system/ensure-ollama-ready`, {
+  const res = await apiFetch(`${BASE_URL}/api/system/ensure-ollama-ready`, {
     method: "POST",
     headers: { accept: "application/json" },
   });
@@ -208,7 +216,7 @@ export async function assessNarrative(data: {
   if (data.extra_fields && Object.keys(data.extra_fields).length) {
     body.append("extra_fields", JSON.stringify(data.extra_fields));
   }
-  const res = await fetch(`${BASE_URL}/api/analysis/intake/assess-narrative`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/intake/assess-narrative`, {
     method: "POST",
     headers: { accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body,
@@ -269,7 +277,7 @@ export async function submitMemberClaim(data: {
   data.photos.forEach((p) => formData.append("photos", p));
   if (data.id_document) formData.append("id_document", data.id_document);
   if (data.defer_analysis) formData.append("defer_analysis", "true");
-  const res = await fetch(`${BASE_URL}/api/analysis/member`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/member`, {
     method: "POST",
     headers: { accept: "application/json" },
     body: formData,
@@ -299,7 +307,7 @@ export async function uploadDocument(data: {
   formData.append("document_type", data.documentType);
   formData.append("uploader_id", data.uploaderId);
   formData.append("file", data.file);
-  const res = await fetch(`${BASE_URL}/api/analysis/documents/upload`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/documents/upload`, {
     method: "POST",
     headers: { accept: "application/json" },
     body: formData,
@@ -319,7 +327,7 @@ export async function uploadTrackingData(data: {
   formData.append("data_type", data.dataType);
   formData.append("uploader_id", data.uploaderId);
   formData.append("file", data.file);
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${data.claimId}/tracking-data`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${data.claimId}/tracking-data`, {
     method: "POST",
     headers: { accept: "application/json" },
     body: formData,
@@ -389,7 +397,7 @@ export async function extractClaimForm(
   formData.append("analyst_id", analystId);
   formData.append("claim_type", claimType);
   files.forEach((f) => formData.append("files", f));
-  const res = await fetch(`${BASE_URL}/api/analysis/claim-form/extract`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim-form/extract`, {
     method: "POST",
     headers: { accept: "application/json" },
     body: formData,
@@ -399,6 +407,7 @@ export async function extractClaimForm(
 
 export type ClaimPhoto = {
   id: number;
+  public_id?: string | null;
   claim_id?: string;
   filename: string;
   party: string;
@@ -410,7 +419,7 @@ export type ClaimPhoto = {
 
 export async function getClaimPhotos(claimId: string, party?: string): Promise<{ success: boolean; photos: ClaimPhoto[] }> {
   const params = party ? `?party=${encodeURIComponent(party)}` : "";
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${claimId}/photos${params}`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${claimId}/photos${params}`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -424,7 +433,7 @@ export async function addClaimPhotos(data: {
   formData.append("uploader_type", data.uploaderType);
   formData.append("uploader_id", data.uploaderId);
   data.photos.forEach((p) => formData.append("photos", p));
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${data.claimId}/photos`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${data.claimId}/photos`, {
     method: "POST",
     headers: { accept: "application/json" },
     body: formData,
@@ -450,7 +459,7 @@ export async function notifyMemberToAddPhotos(claimId: string, requestedBy: stri
   if (missingFields && missingFields.length > 0) {
     body.append("missing_fields", JSON.stringify(missingFields));
   }
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${claimId}/notify-member`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${claimId}/notify-member`, {
     method: "POST",
     headers: { accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body,
@@ -467,7 +476,7 @@ export async function submitMemberFieldAnswers(claimId: string, memberId: string
   const body = new URLSearchParams();
   body.append("member_id", memberId);
   body.append("fields", JSON.stringify(fields));
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${claimId}/member-update-fields`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${claimId}/member-update-fields`, {
     method: "POST",
     headers: { accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body,
@@ -478,7 +487,7 @@ export async function submitMemberFieldAnswers(claimId: string, memberId: string
 export async function getAssessorClaims(assessorId: string, status?: string) {
   const params = new URLSearchParams({ assessor_id: assessorId });
   if (status) params.append("status", status);
-  const res = await fetch(`${BASE_URL}/my-claims?${params}`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/my-claims?${params}`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -498,7 +507,7 @@ export type AssessorDashboardOverview = {
 };
 
 export async function getAssessorDashboardOverview(assessorId: string): Promise<AssessorDashboardOverview> {
-  const res = await fetch(`${BASE_URL}/api/assessor/${assessorId}/dashboard-overview`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/assessor/${assessorId}/dashboard-overview`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -506,7 +515,7 @@ export async function returnAssignmentForReview(data: { assignmentId: string; re
   const formData = new FormData();
   formData.append("reason", data.reason);
   formData.append("returned_by", data.returnedBy);
-  const res = await fetch(`${BASE_URL}/api/assessors/assignment/${data.assignmentId}/return-for-review`, {
+  const res = await apiFetch(`${BASE_URL}/api/assessors/assignment/${data.assignmentId}/return-for-review`, {
     method: "POST",
     headers: { accept: "application/json" },
     body: formData,
@@ -566,7 +575,7 @@ export async function saveDamageDecision(data: {
   formData.append("ai_recommendation", data.aiRecommendation);
   formData.append("assessor_decision", data.assessorDecision);
   formData.append("assessor_id", data.assessorId);
-  const res = await fetch(`${BASE_URL}/api/analysis/photos/damage-decision`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/photos/damage-decision`, {
     method: "POST",
     headers: { accept: "application/json" },
     body: formData,
@@ -578,29 +587,29 @@ export async function getDamageDecisions(claimId: string): Promise<{
   success: boolean;
   decisions: { filename: string; detection_index: number; component: string; ai_recommendation: string; assessor_decision: string; assessor_id: string; decided_at: string }[];
 }> {
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${claimId}/damage-decisions`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${claimId}/damage-decisions`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
 export async function getClaimDetails(claimId: string, assessorId: string) {
-  const res = await fetch(`${BASE_URL}/claim-details/${claimId}?assessor_id=${assessorId}`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/claim-details/${claimId}?assessor_id=${assessorId}`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
 export async function getMemberClaimDetails(claimId: string, memberId: string) {
-  const res = await fetch(`${BASE_URL}/member-claim-details/${claimId}?member_id=${memberId}`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/member-claim-details/${claimId}?member_id=${memberId}`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
 export async function correctDocumentField(data: {
-  documentId: number;
+  documentId: number | string;
   correctedFields: Record<string, unknown>;
   correctedBy: string;
 }) {
   const body = new URLSearchParams();
   body.append("corrected_fields", JSON.stringify(data.correctedFields));
   body.append("corrected_by", data.correctedBy);
-  const res = await fetch(`${BASE_URL}/api/analysis/documents/${data.documentId}/correct`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/documents/${data.documentId}/correct`, {
     method: "POST",
     headers: { accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body,
@@ -616,7 +625,7 @@ export async function scheduleInspection(data: {
 }) {
   const body = new URLSearchParams();
   Object.entries(data).forEach(([k, v]) => { if (v) body.append(k, v); });
-  const res = await fetch(`${BASE_URL}/schedule-inspection`, {
+  const res = await apiFetch(`${BASE_URL}/schedule-inspection`, {
     method: "POST",
     headers: { accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body,
@@ -649,7 +658,7 @@ export async function submitAssessorReport(data: {
   data.photos.forEach((p) => formData.append("photos", p));
   if (data.garage_quote) formData.append("garage_quote", data.garage_quote);
   if (data.id_document) formData.append("id_document", data.id_document);
-  const res = await fetch(`${BASE_URL}/api/analysis/assessor`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/assessor`, {
     method: "POST",
     headers: { accept: "application/json" },
     body: formData,
@@ -672,7 +681,7 @@ export async function submitRepairShopEstimate(data: {
   formData.append("total_cost", String(data.total_cost));
   formData.append("estimate_date", data.estimate_date);
   data.photos.forEach((p) => formData.append("photos", p));
-  const res = await fetch(`${BASE_URL}/api/analysis/repair-shop`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/repair-shop`, {
     method: "POST",
     headers: { accept: "application/json" },
     body: formData,
@@ -691,7 +700,7 @@ export async function getAdminClaims(params: {
   Object.entries(params).forEach(([k, v]) => { 
     if (v !== undefined && v !== null) query.append(k, String(v)); 
   });
-  const res = await fetch(`${BASE_URL}/api/analysis/claims/all?${query}`, { 
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claims/all?${query}`, { 
     headers: { accept: "application/json" } 
   });
   return res.json();
@@ -718,7 +727,7 @@ export type AdminAnalyticsOverview = {
 };
 
 export async function getAdminAnalyticsOverview(days = 30): Promise<AdminAnalyticsOverview> {
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/analytics/overview?days=${days}`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/analytics/overview?days=${days}`, {
     headers: { accept: "application/json" },
   });
   return res.json();
@@ -741,7 +750,7 @@ export async function getLiveAssessmentOperations(params: {
 } = {}): Promise<{ success: boolean; total: number; limit: number; offset: number; operations: LiveOperation[] }> {
   const query = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== "") query.append(k, String(v)); });
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/live-operations?${query}`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/live-operations?${query}`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -758,7 +767,7 @@ export type AiIntelligenceOverview = {
 };
 
 export async function getAiIntelligenceOverview(): Promise<AiIntelligenceOverview> {
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/ai/overview`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/ai/overview`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -771,7 +780,7 @@ export type AiComparisonData = {
 };
 
 export async function getAiVsAssessorComparison(): Promise<AiComparisonData> {
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/ai/comparison`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/ai/comparison`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -785,7 +794,7 @@ export type RiskQueueClaim = {
 };
 
 export async function getAiRiskFraudQueue(limit = 30): Promise<{ success: boolean; total_flagged: number; critical_count: number; review_count: number; queue: RiskQueueClaim[] }> {
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/ai/risk-queue?limit=${limit}`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/ai/risk-queue?limit=${limit}`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -802,14 +811,14 @@ export type DecisionTrace = {
 };
 
 export async function getAiDecisionTrace(claimId: string): Promise<{ success: boolean; claim_id: string; traces: DecisionTrace[] }> {
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/ai/decision-trace/${claimId}`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/ai/decision-trace/${claimId}`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
 export type ClaimRecipient = { type: "member" | "assessor" | "analyst" | "repair_shop"; id: string; name: string; email: string | null };
 
 export async function getClaimRecipients(claimId: string): Promise<{ success: boolean; recipients: ClaimRecipient[] }> {
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/claim/${claimId}/recipients`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/claim/${claimId}/recipients`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -818,7 +827,7 @@ export async function aiDraftClaimMessage(claimId: string, data: { recipientType
   body.append("recipient_type", data.recipientType);
   if (data.recipientName) body.append("recipient_name", data.recipientName);
   if (data.instruction) body.append("instruction", data.instruction);
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/claim/${claimId}/ai-draft-message`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/claim/${claimId}/ai-draft-message`, {
     method: "POST", headers: { accept: "application/json" }, body,
   });
   return res.json();
@@ -830,7 +839,7 @@ export async function sendClaimMessage(claimId: string, data: { toEmail: string;
   body.append("subject", data.subject);
   body.append("body", data.body);
   if (data.recipientType) body.append("recipient_type", data.recipientType);
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/claim/${claimId}/send-message`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/claim/${claimId}/send-message`, {
     method: "POST", headers: { accept: "application/json" }, body,
   });
   return res.json();
@@ -863,7 +872,7 @@ export async function explainRiskScore(claimId: string, data: {
   if (data.narrativeIssueCount) body.append("narrative_issue_count", String(data.narrativeIssueCount));
   if (data.crossPartyIssueCount) body.append("cross_party_issue_count", String(data.crossPartyIssueCount));
   if (data.businessRuleFindings) body.append("business_rule_findings", JSON.stringify(data.businessRuleFindings));
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/claim/${claimId}/explain-risk-score`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/claim/${claimId}/explain-risk-score`, {
     method: "POST", headers: { accept: "application/json" }, body,
   });
   return res.json();
@@ -881,7 +890,7 @@ export type BusinessRuleConfigField = {
 };
 
 export async function getBusinessRulesConfig(): Promise<{ success: boolean; fields: BusinessRuleConfigField[] }> {
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/business-rules-config`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/business-rules-config`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -889,7 +898,7 @@ export async function updateBusinessRulesConfig(updates: Record<string, number |
   const body = new URLSearchParams();
   body.append("updates", JSON.stringify(updates));
   body.append("admin_id", adminId);
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/business-rules-config`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/business-rules-config`, {
     method: "POST", headers: { accept: "application/json" }, body,
   });
   return res.json();
@@ -909,7 +918,7 @@ export type AssessorCapacityRow = {
 };
 
 export async function getAssessorCapacity(): Promise<{ success: boolean; assessors: AssessorCapacityRow[] }> {
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/assessor-capacity`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/assessor-capacity`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -918,7 +927,7 @@ export async function updateAssessorCapacity(assessorId: string, maxWorkload: nu
   body.append("assessor_id", assessorId);
   body.append("max_workload", String(maxWorkload));
   body.append("admin_id", adminId);
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/assessor-capacity`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/assessor-capacity`, {
     method: "POST", headers: { accept: "application/json" }, body,
   });
   return res.json();
@@ -940,23 +949,23 @@ export async function getAdminClaimDetails(claimId: string): Promise<{
   assignments: any[];
   damage_decisions: DamageDecisionRow[];
 }> {
-  const res = await fetch(`${BASE_URL}/api/analysis/admin/claim/${claimId}/details`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/admin/claim/${claimId}/details`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
 export async function getClaimFullReport(claimId: string, includeTimeline = false) {
   const qs = includeTimeline ? "?include_timeline=true" : "";
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${claimId}/full-report${qs}`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${claimId}/full-report${qs}`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
 export async function getClaimSummary(claimId: string) {
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${claimId}/summary`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${claimId}/summary`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
 export async function getSimulationStatus(claimId: string) {
-  const res = await fetch(`${BASE_URL}/api/analysis/claims/${claimId}/simulation-status`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claims/${claimId}/simulation-status`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -975,7 +984,7 @@ export type AiRolRecord = {
 };
 
 export async function getAiRolAuditTrail(claimId: string): Promise<{ claim_id: string; records: AiRolRecord[] }> {
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${claimId}/ai-rol`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${claimId}/ai-rol`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -991,7 +1000,7 @@ export async function recordAiRolAction(data: {
   body.append("action", data.action);
   if (data.capability) body.append("capability", data.capability);
   if (data.reason) body.append("reason", data.reason);
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${data.claim_id}/ai-rol/action`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${data.claim_id}/ai-rol/action`, {
     method: "POST",
     headers: { accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body,
@@ -1014,7 +1023,7 @@ export async function getClaimDecision(claimId: string): Promise<{
   current_decision: ClaimDecision | null;
   history: ClaimDecision[];
 }> {
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${claimId}/decision`, { headers: { accept: "application/json" } });
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${claimId}/decision`, { headers: { accept: "application/json" } });
   return res.json();
 }
 
@@ -1030,7 +1039,7 @@ export async function recordClaimDecision(data: {
   body.append("decided_by", data.decided_by);
   if (data.reason) body.append("reason", data.reason);
   if (data.payout_amount !== undefined) body.append("payout_amount", String(data.payout_amount));
-  const res = await fetch(`${BASE_URL}/api/analysis/claim/${data.claim_id}/decision`, {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${data.claim_id}/decision`, {
     method: "POST",
     headers: { accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body,

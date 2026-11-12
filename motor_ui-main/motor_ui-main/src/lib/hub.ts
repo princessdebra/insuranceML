@@ -1,4 +1,5 @@
 import { BASE_URL } from "@/lib/api";
+import { apiFetch } from "@/lib/apiClient";
 
 export type HubRole = "analyst" | "repair_shop" | "assessor" | "siu";
 
@@ -39,10 +40,12 @@ const j = async (res: Response) => {
   return data;
 };
 const post = (path: string, body: unknown) =>
-  fetch(`${BASE_URL}/api/hub${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(j);
-const get = (path: string) => fetch(`${BASE_URL}/api/hub${path}`).then(j);
+  apiFetch(`${BASE_URL}/api/hub${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(j);
+const get = (path: string) => apiFetch(`${BASE_URL}/api/hub${path}`).then(j);
 
-export const hubWsUrl = (role: HubRole, id: string) => `${BASE_URL.replace(/^http/, "ws")}/api/hub/ws/${role}/${encodeURIComponent(id)}`;
+/** WebSocket URL. `ticket` is the one-time value from POST /auth/ws-ticket (browsers can't send an Authorization header on a socket). */
+export const hubWsUrl = (role: HubRole, id: string, ticket?: string) =>
+  `${BASE_URL.replace(/^http/, "ws")}/api/hub/ws/${role}/${encodeURIComponent(id)}${ticket ? `?ticket=${encodeURIComponent(ticket)}` : ""}`;
 
 export const listShops = (claimId?: string, opts: { q?: string; limit?: number } = {}): Promise<{ shops: RepairShop[]; total: number; accident_location: string | null; resolved: { town: string; matched: string; precision: string } | null }> => {
   const p = new URLSearchParams();
@@ -54,7 +57,7 @@ export const listShops = (claimId?: string, opts: { q?: string; limit?: number }
 };
 export const getShop = (id: string): Promise<{ shop: RepairShop }> => get(`/shops/${id}`);
 export const setShopAvailability = (id: string, availability: "available" | "busy") =>
-  fetch(`${BASE_URL}/api/hub/shops/${id}/availability`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ availability }) }).then(j);
+  apiFetch(`${BASE_URL}/api/hub/shops/${id}/availability`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ availability }) }).then(j);
 
 export const createAppointment = (b: { claim_id: string; shop_id: string; analyst_id: string; date: string; start_time: string; end_time: string }): Promise<{ appointment: Appointment; thread_id: string }> =>
   post("/appointments", b);
