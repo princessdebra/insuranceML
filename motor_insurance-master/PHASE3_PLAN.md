@@ -224,6 +224,7 @@ Access-audit log (append-only `access_audit`: who, role, action, resource, claim
 **Blocking for Step B**
 7. **Email provider** for transactional mail (SES / Postmark / SendGrid / other) and who owns the sending domain (SPF/DKIM/DMARC)? Until then I implement the interface and test with a fake.
 8. **Password reset email source:** actuaries and admins have **no email on file**. Add an email column (admin-managed), or keep reset admin-only for those two roles?
+   **DECIDED (user): add an email column.** Implementation note for B4: nullable `email` on `reserving_users` and on the admin table (Alembic migration in C1; until then an idempotent `ALTER TABLE ... ADD COLUMN`), set by an admin-only endpoint, validated and lower-cased, unique where not null. Self-service reset stays disabled for any account with no email (admin-initiated reset remains the fallback), and the reset response never reveals whether an email exists.
 9. **Staff email domain(s)** for the `send-message` allow-list (e.g. `@oldmutual.co.ke`)?
 10. **Signed links (B5):** confirm they stay **login-required** (opaque random token, no magic-link sign-in). OK?
 11. **Optimistic locking (B6):** `version` on `claim_assignments` + `claims` with `If-Match` **optional first, required later**. OK? And is `claims` really meant to have no single status column?
