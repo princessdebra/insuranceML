@@ -36,6 +36,7 @@ export type AnalysisQueueSummary = {
   oldest_queued_at: string | null;
   failed_jobs: AnalysisJob[];
   unanalysed_claims: { claim_id: string; member_id: string | null; created_at: string | null }[];
+  unanalysed_total: number;
   max_concurrent: number;
 };
 

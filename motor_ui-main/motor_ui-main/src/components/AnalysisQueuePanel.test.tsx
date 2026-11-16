@@ -15,6 +15,7 @@ const summary = (over: Record<string, unknown> = {}) => ({
   failed_jobs: [{ job_id: 7, claim_id: "CLM-2026-000120", kind: "member", status: "failed", attempts: 4, max_attempts: 4,
                   last_error: "GatewayError: timed out", created_at: null, started_at: null, finished_at: null, next_attempt_at: null }],
   unanalysed_claims: [{ claim_id: "CLM-2026-000099", member_id: "MEM1", created_at: "2026-11-01 09:00:00" }],
+  unanalysed_total: 1,
   ...over,
 });
 
@@ -51,8 +52,19 @@ describe("AnalysisQueuePanel", () => {
     await waitFor(() => expect(api.reanalyseClaim).toHaveBeenCalledWith("CLM-2026-000099"));
   });
 
+  it("lists at most 10 never-analysed claims and counts the rest", async () => {
+    const many = Array.from({ length: 30 }, (_, i) => ({ claim_id: `CLM-SYN-${i}`, member_id: null, created_at: null }));
+    api.getAnalysisQueueSummary.mockResolvedValue(summary({ failed_jobs: [], failed: 0, unanalysed_claims: many, unanalysed_total: 111 }));
+    show();
+    expect(await screen.findByText("CLM-SYN-0")).toBeInTheDocument();
+    expect(screen.queryByText("CLM-SYN-10")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Run analysis" })).toHaveLength(10);
+    expect(screen.getByText(/and 101 more/)).toBeInTheDocument();
+    expect(screen.getByText("111")).toBeInTheDocument();
+  });
+
   it("says so plainly when everything is analysed", async () => {
-    api.getAnalysisQueueSummary.mockResolvedValue(summary({ failed: 0, failed_jobs: [], unanalysed_claims: [], queued: 0, running: 0 }));
+    api.getAnalysisQueueSummary.mockResolvedValue(summary({ failed: 0, failed_jobs: [], unanalysed_claims: [], unanalysed_total: 0, queued: 0, running: 0 }));
     show();
     expect(await screen.findByText("Every claim has been analysed.")).toBeInTheDocument();
   });

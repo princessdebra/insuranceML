@@ -61,7 +61,10 @@ export default function AnalysisQueuePanel({ claimLinkBase = "/analyst/claim" }:
   }
   if (!data) return null;
 
-  const problems = data.failed_jobs.length + data.unanalysed_claims.length;
+  const SHOWN = 10;
+  const unanalysedTotal = data.unanalysed_total ?? data.unanalysed_claims.length;
+  const unanalysedShown = data.unanalysed_claims.slice(0, SHOWN);
+  const problems = data.failed_jobs.length + unanalysedTotal;
   return (
     <section aria-label="Analysis queue" className="bg-card rounded-2xl border border-border shadow-sm mb-6 overflow-hidden">
       <div className="px-5 py-3 flex flex-wrap items-center gap-x-6 gap-y-1 text-sm">
@@ -72,8 +75,8 @@ export default function AnalysisQueuePanel({ claimLinkBase = "/analyst/claim" }:
         <span><b>{data.running}</b> running</span>
         <span><b>{data.queued}</b> waiting{data.oldest_queued_at ? ` (oldest since ${when(data.oldest_queued_at)})` : ""}</span>
         <span className={data.failed ? "text-destructive font-bold" : ""}><b>{data.failed}</b> failed</span>
-        {data.unanalysed_claims.length > 0 && (
-          <span className="text-amber-600 font-bold"><b>{data.unanalysed_claims.length}</b> never analysed</span>
+        {unanalysedTotal > 0 && (
+          <span className="text-amber-600 font-bold"><b>{unanalysedTotal}</b> never analysed</span>
         )}
         {problems === 0 && <span className="text-muted-foreground">Every claim has been analysed.</span>}
       </div>
@@ -101,7 +104,7 @@ export default function AnalysisQueuePanel({ claimLinkBase = "/analyst/claim" }:
               </button>
             </li>
           ))}
-          {data.unanalysed_claims.map((c) => (
+          {unanalysedShown.map((c) => (
             <li key={`c${c.claim_id}`} className="px-5 py-3 flex flex-col sm:flex-row sm:items-center gap-2 justify-between">
               <div>
                 <Link to={`${claimLinkBase}/${encodeURIComponent(c.claim_id)}`} className="font-bold text-primary hover:underline">
@@ -119,6 +122,11 @@ export default function AnalysisQueuePanel({ claimLinkBase = "/analyst/claim" }:
               </button>
             </li>
           ))}
+          {unanalysedTotal > unanalysedShown.length && (
+            <li className="px-5 py-2 text-xs text-muted-foreground">
+              …and {unanalysedTotal - unanalysedShown.length} more submitted claims with no AI analysis (most recent shown).
+            </li>
+          )}
         </ul>
       )}
     </section>

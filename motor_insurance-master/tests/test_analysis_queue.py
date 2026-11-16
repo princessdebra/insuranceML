@@ -20,11 +20,11 @@ def env(tmp_path, monkeypatch):
     c.close()
 
 
-def _claim(mod, claim_id, member="MEM-Q1", analysis="{}", created="2026-01-01 10:00:00"):
+def _claim(mod, claim_id, member="MEM-Q1", analysis="{}", created="2026-01-01 10:00:00", cost=1):
     with mod.db_manager.get_connection() as conn:
         conn.execute("INSERT INTO claims (claim_id, narrative, estimated_cost, location, accident_time, fraud_risk_score, "
                      "risk_level, processing_time_ms, analysis_result, member_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                     (claim_id, "n", 1, "Nairobi", "2026-01-01", 0, "low", 0, analysis, member, created))
+                     (claim_id, "n", cost, "Nairobi", "2026-01-01", 0, "low", 0, analysis, member, created))
         conn.commit()
 
 
@@ -213,8 +213,9 @@ def test_worker_runs_every_job_and_respects_the_concurrency_cap(env):
 # ── analyst visibility + access ──────────────────────────────────────────────────────────
 def test_analyst_sees_failed_jobs_and_unanalysed_claims_and_can_retry(env):
     mod, q, c = env
-    _claim(mod, "CLM-OLD")                                            # never analysed, no job
+    _claim(mod, "CLM-OLD")                                            # submitted, never analysed, no job
     _claim(mod, "CLM-OK", analysis=json.dumps({"risk_level": "low"}))  # analysed: not listed
+    _claim(mod, "CLM-DRAFT", cost=0)                                  # created but never submitted: not listed
 
     async def boom(claim_id):
         raise RuntimeError("x")
@@ -228,7 +229,7 @@ def test_analyst_sees_failed_jobs_and_unanalysed_claims_and_can_retry(env):
     assert r.status_code == 200
     s = r.json()
     assert s["failed"] == 1 and s["failed_jobs"][0]["job_id"] == jid
-    assert [x["claim_id"] for x in s["unanalysed_claims"]] == ["CLM-OLD"]
+    assert [x["claim_id"] for x in s["unanalysed_claims"]] == ["CLM-OLD"] and s["unanalysed_total"] == 1
     r = c.post(f"/api/analysis/jobs/{jid}/retry", headers=h)
     assert r.status_code == 200 and r.json()["job"]["status"] == "queued"
     assert c.post(f"/api/analysis/jobs/{jid}/retry", headers=h).status_code == 409   # not failed any more

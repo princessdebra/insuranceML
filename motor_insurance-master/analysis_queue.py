@@ -411,18 +411,33 @@ def list_jobs(status: Optional[str] = None, limit: int = 100) -> List[dict]:
         return [_public(dict(r)) for r in conn.execute(q, args).fetchall()]
 
 
-def unanalysed_claims(older_than_s: int = 15 * 60, limit: int = 100) -> List[dict]:
-    """Claims with no analysis result, not deliberately deferred, older than a grace period, and no job pending."""
-    cutoff = datetime.utcfromtimestamp(time.time() - older_than_s).strftime("%Y-%m-%d %H:%M:%S")
-    with db_manager.get_connection() as conn:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(claims)")}
-        deferred = "AND COALESCE(c.analysis_deferred, 0) = 0" if "analysis_deferred" in cols else ""
-        rows = conn.execute(
-            f"SELECT c.claim_id, c.member_id, c.created_at FROM claims c "
-            f"WHERE (c.analysis_result IS NULL OR c.analysis_result IN ('', '{{}}')) {deferred} "
+def _unanalysed_where(conn) -> str:
+    """Submitted claims (they have photos or a cost -- a claim created but never submitted has neither) with no
+    analysis result, not deliberately deferred, older than the grace period, and no job waiting or running."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(claims)")}
+    deferred = "AND COALESCE(c.analysis_deferred, 0) = 0" if "analysis_deferred" in cols else ""
+    return (f"(c.analysis_result IS NULL OR c.analysis_result IN ('', '{{}}')) {deferred} "
+            f"AND (COALESCE(c.estimated_cost, 0) > 0 OR EXISTS (SELECT 1 FROM claim_photo_files p "
+            f"WHERE p.claim_id = c.claim_id AND p.party = 'member')) "
             f"AND c.created_at < ? AND NOT EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.claim_id = c.claim_id "
-            f"AND j.status IN ('queued', 'running')) ORDER BY c.created_at DESC LIMIT ?", (cutoff, limit)).fetchall()
+            f"AND j.status IN ('queued', 'running'))")
+
+
+def _cutoff(older_than_s: int) -> str:
+    return datetime.utcfromtimestamp(time.time() - older_than_s).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def unanalysed_claims(older_than_s: int = 15 * 60, limit: int = 100) -> List[dict]:
+    with db_manager.get_connection() as conn:
+        rows = conn.execute(f"SELECT c.claim_id, c.member_id, c.created_at FROM claims c WHERE {_unanalysed_where(conn)} "
+                            f"ORDER BY c.created_at DESC LIMIT ?", (_cutoff(older_than_s), limit)).fetchall()
     return [dict(r) for r in rows]
+
+
+def unanalysed_count(older_than_s: int = 15 * 60) -> int:
+    with db_manager.get_connection() as conn:
+        return conn.execute(f"SELECT COUNT(*) FROM claims c WHERE {_unanalysed_where(conn)}",
+                            (_cutoff(older_than_s),)).fetchone()[0]
 
 
 def summary() -> dict:
@@ -434,6 +449,7 @@ def summary() -> dict:
         "done": counts.get(DONE, 0), "oldest_queued_at": _iso(oldest),
         "failed_jobs": list_jobs(FAILED, 50),
         "unanalysed_claims": unanalysed_claims(),
+        "unanalysed_total": unanalysed_count(),
         "max_concurrent": _worker.concurrency if _worker else _max_concurrent(),
     }
 
