@@ -4,6 +4,7 @@ import { Link, useNavigate } from "react-router-dom";
 import AdminLayout from "@/layouts/AdminLayout";
 import { getAdminClaims, getAdminAnalyticsOverview, AdminAnalyticsOverview } from "@/lib/api";
 import OversightPanel from "@/components/OversightPanel";
+import AnalysisQueuePanel from "@/components/AnalysisQueuePanel";
 import LiveOperationsTable from "@/components/LiveOperationsTable";
 import { getSessionId } from "@/lib/session";
 
@@ -136,6 +137,8 @@ export default function AdminDashboard() {
         </div>
 
         <OversightPanel data={overview} loading={overviewLoading} />
+
+        <AnalysisQueuePanel claimLinkBase="/admin/claim" />
 
         <LiveOperationsTable />
 

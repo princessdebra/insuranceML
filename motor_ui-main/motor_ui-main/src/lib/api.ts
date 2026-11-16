@@ -13,6 +13,50 @@ export const documentFilePath = (r: EvidenceRef) => `${BASE_URL}/api/analysis/do
 export const trackingFilePath = (r: EvidenceRef) => `${BASE_URL}/api/analysis/tracking-data/${evidenceKey(r)}/file`;
 export const simulationVideoPath = (claimId: string) => `${BASE_URL}/api/analysis/claims/${encodeURIComponent(claimId)}/simulation-video`;
 
+// ── Analysis queue (backend analysis_queue.py) ───────────────────────────────────────────
+export type AnalysisJob = {
+  job_id: number;
+  claim_id: string;
+  kind: string;
+  status: "queued" | "running" | "done" | "failed";
+  attempts: number;
+  max_attempts: number;
+  last_error: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  next_attempt_at: string | null;
+};
+export type AnalysisQueueSummary = {
+  success: boolean;
+  queued: number;
+  running: number;
+  failed: number;
+  done: number;
+  oldest_queued_at: string | null;
+  failed_jobs: AnalysisJob[];
+  unanalysed_claims: { claim_id: string; member_id: string | null; created_at: string | null }[];
+  max_concurrent: number;
+};
+
+export async function getAnalysisQueueSummary(): Promise<AnalysisQueueSummary> {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/jobs/summary`, { headers: { accept: "application/json" } });
+  if (!res.ok) throw new Error(`Analysis queue unavailable (${res.status})`);
+  return res.json();
+}
+
+export async function retryAnalysisJob(jobId: number): Promise<{ success: boolean; detail?: string }> {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/jobs/${jobId}/retry`, { method: "POST", headers: { accept: "application/json" } });
+  return res.json();
+}
+
+export async function reanalyseClaim(claimId: string): Promise<{ success: boolean; job_id?: number; detail?: string }> {
+  const res = await apiFetch(`${BASE_URL}/api/analysis/claim/${encodeURIComponent(claimId)}/reanalyse`, {
+    method: "POST", headers: { accept: "application/json" },
+  });
+  return res.json();
+}
+
 export async function transcribeAudio(audioBlob: Blob, filename: string, language: "en" | "sw" = "en"): Promise<{
   success: boolean;
   text?: string;

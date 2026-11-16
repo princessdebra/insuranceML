@@ -32,8 +32,9 @@ import devserver_watchdog
 import http_hardening as hh
 from upload_security import read_upload
 import email_service
+import analysis_queue
 import os
- 
+
 logger = logging.getLogger(__name__)
  
 claims_router = APIRouter(prefix="/api/claims", tags=["Claims"])
@@ -198,6 +199,14 @@ async def _process_member_claim_background(
             for d in db_manager.get_documents_by_claim(claim_id, party="member")
         ]
 
+        # On a retry the ID document may already have been stored (and is then in documents_ocr above): don't
+        # store it twice.
+        if id_document_data and analysis_queue.current_attempt() > 1 and any(
+            d.get("document_type") == "id_document" and d.get("filename") == id_document_data[1]
+            for d in db_manager.get_documents_by_claim(claim_id, party="member")
+        ):
+            id_document_data = None
+
         for doc_data, doc_type in (
             (id_document_data, "id_document"),
         ):
@@ -307,6 +316,7 @@ async def _process_member_claim_background(
         logger.error(f"[background] Member analysis failed for {claim_id}: {str(e)}")
         import traceback
         logger.error(traceback.format_exc())
+        raise  # the analysis queue retries it / marks it failed
 
 
 async def _process_assessor_analysis_background(
@@ -394,6 +404,7 @@ async def _process_assessor_analysis_background(
         logger.error(f"[background] Assessor analysis failed for {claim_id}: {str(e)}")
         import traceback
         logger.error(traceback.format_exc())
+        raise  # the analysis queue retries it / marks it failed
 
 
 async def _process_repairshop_analysis_background(
@@ -409,6 +420,22 @@ async def _process_repairshop_analysis_background(
 ):
     try:
         claim_row = db_manager.get_claim(claim_id) or {}
+
+        # The inputs were captured when the repair shop submitted. An assessor (or member) analysis that finished
+        # after that -- the queue runs one job per claim at a time, so it finished just before this one -- would
+        # otherwise be overwritten by this final store_claim(). Same re-check the member/assessor tasks do.
+        try:
+            existing = claim_row.get("analysis_result")
+            existing = (json.loads(existing) if isinstance(existing, str) and existing else existing) or {}
+            sub = existing.get("assessor_submission") or {}
+            if not assessor_report and sub.get("report"):
+                assessor_report = sub["report"]
+                assessor_photo_data = [(p["file_data"], p["filename"])
+                                       for p in db_manager.get_photos_by_claim_and_party(claim_id, "assessor")]
+            if not member_narrative and (existing.get("member_submission") or {}).get("narrative"):
+                member_narrative = existing["member_submission"]["narrative"]
+        except Exception as e:
+            logger.warning(f"Could not recover current assessor/member data for {claim_id}: {e}")
 
         orchestrator = get_claim_orchestrator()
         analysis_result = await orchestrator.analyze_multiparty_claim(
@@ -434,6 +461,7 @@ async def _process_repairshop_analysis_background(
         logger.error(f"[background] Repair shop analysis failed for {claim_id}: {str(e)}")
         import traceback
         logger.error(traceback.format_exc())
+        raise  # the analysis queue retries it / marks it failed
 
 
 @analysis_router.post("/intake/assess-narrative", dependencies=[Depends(hh.rate_limit("llm"))])
@@ -679,6 +707,7 @@ async def _reevaluate_business_rules_background(claim_id: str):
         logger.info(f"Business rules re-evaluated for {claim_id} after document upload — risk_level now {new_level}")
     except Exception as e:
         logger.error(f"Business rules re-evaluation failed for {claim_id}: {str(e)}")
+        raise  # the analysis queue retries it / marks it failed
 
 
 async def _reprocess_claim_after_late_photos_background(claim_id: str):
@@ -783,6 +812,71 @@ async def _reprocess_claim_after_late_photos_background(claim_id: str):
         logger.error(f"[background] Reprocess after late photos failed for {claim_id}: {str(e)}")
         import traceback
         logger.error(traceback.format_exc())
+        raise  # the analysis queue retries it / marks it failed
+
+
+# ── persistent analysis queue (analysis_queue.py) ─────────────────────────────────────────
+analysis_queue.register("member", _process_member_claim_background)
+analysis_queue.register("assessor", _process_assessor_analysis_background)
+analysis_queue.register("repair_shop", _process_repairshop_analysis_background)
+analysis_queue.register("reprocess", _reprocess_claim_after_late_photos_background)
+analysis_queue.register("business_rules", _reevaluate_business_rules_background)
+try:
+    analysis_queue.init()
+except Exception as e:  # the startup hook tries again
+    logger.warning(f"analysis queue table not created at import: {e}")
+
+_JOB_STATUSES = ("queued", "running", "done", "failed")
+
+
+def _caller_id() -> Optional[str]:
+    import access_control
+    p = access_control.current_principal.get()
+    return f"{p.role}:{p.ref_id}" if p else None
+
+
+@analysis_router.get("/jobs/summary")
+async def analysis_jobs_summary():
+    """Analyst view of the analysis queue: counts, failed jobs, and claims that never got an analysis."""
+    return {"success": True, **await asyncio.to_thread(analysis_queue.summary)}
+
+
+@analysis_router.get("/jobs")
+async def list_analysis_jobs(status_filter: Optional[str] = Query(None, alias="status"),
+                             limit: int = Query(100, ge=1, le=500)):
+    if status_filter and status_filter not in _JOB_STATUSES:
+        raise HTTPException(status_code=400, detail=f"status must be one of {', '.join(_JOB_STATUSES)}")
+    return {"success": True, "jobs": await asyncio.to_thread(analysis_queue.list_jobs, status_filter, limit)}
+
+
+@analysis_router.post("/jobs/{job_id}/retry")
+async def retry_analysis_job(job_id: int):
+    try:
+        job = await asyncio.to_thread(analysis_queue.retry, job_id, _caller_id())
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Job not found")
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"success": True, "job": job}
+
+
+@analysis_router.get("/claim/{claim_id}/analysis-status")
+async def claim_analysis_status(claim_id: str):
+    if not db_manager.get_claim(claim_id):
+        raise HTTPException(status_code=404, detail="Claim not found")
+    return {"success": True, **await asyncio.to_thread(analysis_queue.claim_status, claim_id)}
+
+
+@analysis_router.post("/claim/{claim_id}/reanalyse")
+async def reanalyse_claim(claim_id: str):
+    """Queue a full re-analysis of a claim (e.g. one that never got analysed, or whose analysis failed)."""
+    claim = db_manager.get_claim(claim_id)
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    if claim.get("analysis_deferred"):
+        raise HTTPException(status_code=409, detail="This claim is waiting for the member's missing details and photos")
+    job_id = analysis_queue.enqueue("reprocess", claim_id, claim_id, coalesce=True, enqueued_by=_caller_id())
+    return {"success": True, "claim_id": claim_id, "job_id": job_id}
 
 
 @analysis_router.post("/speech-to-text", dependencies=[Depends(hh.rate_limit("llm"))])
@@ -915,7 +1009,7 @@ async def upload_and_ocr_document(
         # "unreported theft" / "missing evidence" business-rules flags
         # instead of leaving them stuck from the original evaluation.
         if document_type == "police_abstract" and party == "member":
-            background_tasks.add_task(_reevaluate_business_rules_background, claim_id)
+            analysis_queue.enqueue("business_rules", claim_id, claim_id, coalesce=True)
 
         return {
             "success": True,
@@ -1307,7 +1401,7 @@ def _maybe_start_deferred_analysis(claim_id: str, background_tasks) -> Optional[
         db_manager.add_claim_status(conn, claim_id, "analysis_started", "system",
                                     "Member supplied the missing details and photos -- analysis started")
         conn.commit()
-    background_tasks.add_task(_reprocess_claim_after_late_photos_background, claim_id)
+    analysis_queue.enqueue("reprocess", claim_id, claim_id, coalesce=True)
     return True
 
 
@@ -1371,7 +1465,7 @@ async def add_claim_photos(
 
         if stored:
             if _maybe_start_deferred_analysis(claim_id, background_tasks) is None:
-                background_tasks.add_task(_reprocess_claim_after_late_photos_background, claim_id)
+                analysis_queue.enqueue("reprocess", claim_id, claim_id, coalesce=True)
 
         logger.info(f"{len(stored)} photo(s) added to {claim_id} by {uploader_type} {uploader_id} — full re-analysis queued")
         return {"success": True, "claim_id": claim_id, "photos_added": len(stored), "photos": stored}
@@ -1520,7 +1614,7 @@ async def member_update_claim_fields(
         # analyzed/visible with the member's real answer either way.
         if result.get("updated"):
             if _maybe_start_deferred_analysis(claim_id, background_tasks) is None:
-                background_tasks.add_task(_reprocess_claim_after_late_photos_background, claim_id)
+                analysis_queue.enqueue("reprocess", claim_id, claim_id, coalesce=True)
         return {"success": True, **result}
 
     except PermissionError as e:
@@ -1754,13 +1848,14 @@ async def submit_member_claim(
                                             "Waiting for the member to supply the missing details and photos before analysis starts")
                 conn.commit()
         else:
-            background_tasks.add_task(
-                _process_member_claim_background,
+            analysis_queue.enqueue(
+                "member", claim_id,
                 claim_id, enriched_narrative, photo_data, estimated_cost, location,
                 id_document_data, parsed_structured_details,
+                enqueued_by=member_id,
             )
 
-        logger.info(f"Member submission accepted for {claim_id} — analysis running in background")
+        logger.info(f"Member submission accepted for {claim_id} — analysis queued")
 
         return {
             "success": True,
@@ -1905,15 +2000,16 @@ async def submit_assessor_report(
         )
         enriched_report = f"{measurement_block}\n\nASSESSOR REPORT:\n{clean_report}" if measurement_block else clean_report
 
-        background_tasks.add_task(
-            _process_assessor_analysis_background,
+        analysis_queue.enqueue(
+            "assessor", claim_id,
             claim_id, member_narrative, member_photo_data, enriched_report,
             assessor_photo_data, estimated_cost, location,
             crush_depth_mm, approach_angle_deg, assessor_id,
             garage_quote_data, id_document_data,
+            enqueued_by=assessor_id,
         )
 
-        logger.info(f"Assessor submission accepted for {claim_id} — analysis running in background")
+        logger.info(f"Assessor submission accepted for {claim_id} — analysis queued")
 
         # Best-effort -- never blocks the assessor's submission if email
         # fails/isn't configured.
@@ -2064,13 +2160,14 @@ async def submit_repair_shop_estimate(
             )
             conn.commit()
 
-        background_tasks.add_task(
-            _process_repairshop_analysis_background,
+        analysis_queue.enqueue(
+            "repair_shop", claim_id,
             claim_id, member_narrative, member_photo_data, assessor_report,
-            assessor_photo_data, clean_estimate, repair_photo_data, total_cost, location
+            assessor_photo_data, clean_estimate, repair_photo_data, total_cost, location,
+            enqueued_by=shop_id,
         )
 
-        logger.info(f"Repair shop submission accepted for {claim_id} — final analysis running in background")
+        logger.info(f"Repair shop submission accepted for {claim_id} — final analysis queued")
 
         return {
             "success": True,

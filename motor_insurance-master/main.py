@@ -1294,6 +1294,9 @@ async def startup_event():
     logger.info("Starting Old Mutual Motor Underwriting AI")
     logger.info("AI-powered fraud detection system initializing...")
     logger.info("Kenya-specific integrations ready")
+    import analysis_queue
+    analysis_queue.init()
+    analysis_queue.start_worker()   # resumes analyses a previous process left unfinished
     logger.info("System startup complete")
 
 # Shutdown event
@@ -1301,6 +1304,8 @@ async def startup_event():
 async def shutdown_event():
     """Application shutdown event"""
     logger.info("Shutting down Old Mutual Motor Underwriting AI")
+    import analysis_queue
+    await analysis_queue.stop_worker()  # running analyses go back to the queue and resume on the next start
     logger.info("Saving system state...")
     logger.info("Shutdown complete")
 

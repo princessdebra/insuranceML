@@ -153,6 +153,12 @@ POLICY: Dict[Tuple[str, str], Rule] = {
     ("GET", "/api/analysis/claim/{claim_id}/tracking-data"): rule((M, A, S, U, D), ClaimRef("claim_id", "path")),
     ("GET", "/api/analysis/claims/all"): rule((A, U, D)),
     ("GET", "/api/analysis/claims/list"): rule((A, U, D)),
+    # analysis queue (analysis_queue.py): staff can see it; analysts/admins can retry or re-run
+    ("GET", "/api/analysis/jobs/summary"): rule((A, U, D)),
+    ("GET", "/api/analysis/jobs"): rule((A, U, D)),
+    ("POST", "/api/analysis/jobs/{job_id}/retry"): rule((A, D)),
+    ("GET", "/api/analysis/claim/{claim_id}/analysis-status"): rule((A, U, D), ClaimRef("claim_id", "path")),
+    ("POST", "/api/analysis/claim/{claim_id}/reanalyse"): rule((A, D), ClaimRef("claim_id", "path")),
     ("GET", "/api/analysis/claims/{claim_id}/simulation-status"): rule((A, S, U, D), ClaimRef("claim_id", "path")),
     ("GET", "/api/analysis/claims/{claim_id}/simulation-video"): rule((A, S, U, D), ClaimRef("claim_id", "path")),
     ("POST", "/api/analysis/documents/upload"): rule((M, A, S, D), own("uploader_id", "body", (M, S)), ClaimRef("claim_id", "body")),

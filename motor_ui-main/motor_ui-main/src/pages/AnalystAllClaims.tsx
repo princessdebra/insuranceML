@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import AnalystLayout from "@/layouts/AnalystLayout";
+import AnalysisQueuePanel from "@/components/AnalysisQueuePanel";
 import { getAdminClaims } from "@/lib/api";
 import { getSessionId } from "@/lib/session";
 
@@ -94,6 +95,8 @@ export default function AnalystAllClaims() {
           <h2 className="text-3xl font-black text-foreground">All Claims</h2>
           <p className="text-muted-foreground mt-1 text-sm">Every claim in the system, grouped by how much attention it needs.</p>
         </div>
+
+        <AnalysisQueuePanel />
 
         {/* Tabs */}
         <div className="flex items-center gap-2 mb-6 border-b border-border">

@@ -15,7 +15,7 @@ from unittest.mock import MagicMock
 _HEAVY = ["openai", "ultralytics", "faster_whisper", "fitz", "pybullet"]
 
 _APP_MODULES = [
-    "auth", "auth_routes", "access_control",
+    "auth", "auth_routes", "access_control", "analysis_queue",
     "main", "routes", "service", "database", "agents", "ai_rol", "business_rules", "email_service",
     "reconstruction_routes", "repair_shop_hub", "repair_shop_seed", "reserving_routes", "reserving_db",
     "http_hardening", "upload_security", "terrain_service", "devserver_watchdog", "registry_adapter",
